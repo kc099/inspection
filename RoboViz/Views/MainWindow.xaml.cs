@@ -394,7 +394,7 @@ namespace RoboViz
                         _triggerService.Start();
 
                         BtnTriggerStart.IsEnabled = false;
-                        BtnTriggerStop.IsEnabled = true;
+                        // BtnTriggerStop.IsEnabled = true; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
                         string transportStatus = string.Equals(config.CommunicationMode, "http", StringComparison.OrdinalIgnoreCase)
                             ? "HTTP outputs"
                             : ( _modbus?.IsConnected == true ? $"{config.ComPort} @ {config.BaudRate}" : "modbus outputs" );
@@ -690,7 +690,7 @@ namespace RoboViz
                     _triggerService.Dispose();
                     _triggerService = null;
                     BtnTriggerStart.IsEnabled = true;
-                    BtnTriggerStop.IsEnabled = false;
+                    // BtnTriggerStop.IsEnabled = false; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
                     TriggerStatusText.Text = "Stopped (stream stopped)";
                     TriggerStatusText.Foreground = DimGray;
                     TriggerPollText.Text = "";
@@ -1133,13 +1133,16 @@ namespace RoboViz
             }
         }
 
+        // Stop Trigger button disabled 2026-07-24 (see docs/fix-log.md) — this handler is
+        // now unreachable from the UI, kept only so the Stop Trigger flow can be restored
+        // by uncommenting the button in MainWindow.xaml.
         private void TriggerStop_Click(object sender, RoutedEventArgs e)
         {
             _triggerService?.Stop();
             _triggerService?.Dispose();
             _triggerService = null;
             BtnTriggerStart.IsEnabled = true;
-            BtnTriggerStop.IsEnabled = false;
+            // BtnTriggerStop.IsEnabled = false; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
             TriggerStatusText.Text = "Stopped";
             TriggerStatusText.Foreground = DimGray;
             TriggerPollText.Text = "";

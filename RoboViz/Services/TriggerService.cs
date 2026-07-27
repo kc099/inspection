@@ -450,13 +450,11 @@ public class TriggerService : IDisposable
 
         // Re-assemble ordered output lists, skipping slots whose frame was null.
         var resultList = new System.Collections.Generic.List<InspectionResult>(n);
-        var frameList = new System.Collections.Generic.List<Bitmap>(n);
         var slotList = new System.Collections.Generic.List<int>(n);
         for (int i = 0; i < n; i++)
         {
             if (resultsByIdx[i] == null) continue;
             resultList.Add(resultsByIdx[i]!);
-            frameList.Add(frames[i]!);
             slotList.Add(slotsForTrigger[i].Slot);
         }
 
@@ -469,12 +467,10 @@ public class TriggerService : IDisposable
         Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — Inference complete: wall={totalInspMs:F1}ms batch={batchMs}ms | sequential-equiv={sumMs}ms | speedup={speedup:F1}x");
         Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — Verdicts: [{string.Join(", ", results.Select(r => $"CAM{slotList[Array.IndexOf(results, r)] + 1}={r.Verdict}"))}]");
 
-        // Dispose frames not used as overlay
-        for (int i = 0; i < frameList.Count; i++)
-        {
-            if (!ReferenceEquals(frameList[i], results[i].OverlayImage))
-                frameList[i].Dispose();
-        }
+        // NOTE: Do NOT dispose frames here. OverlayImage bitmaps inside InspectionResult are
+        // accessed asynchronously by the UI thread via Dispatcher.BeginInvoke — disposing them
+        // on the consumer thread before the UI has rendered causes ObjectDisposedException.
+        // Non-overlay source frames are already disposed inside InspectionService.InspectMaskRCNN.
 
         Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 5 — Posting {results.Length} result(s) to UI");
         _onResult(new TriggerResultEvent
@@ -598,16 +594,18 @@ public class TriggerService : IDisposable
             }
             else
             {
-                if (anyReject)
-                {
-                    if (Activate(OutputChannel.Cam234Reject, _config.OutputCoils.Cam234_RejectDelayMs, _config.OutputCoils.CoilOnDurationMs, "Cam234_Reject", out string? err))
-                        activated.Add($"Cam234_Reject@{_config.OutputCoils.Cam234_RejectCoil}");
-                    else { allOk = false; lastError = err; }
-                }
+                // Rework priority: if cam2 is REWORK, activate only rework — suppress reject entirely.
+                // Only fall through to reject if there is no rework verdict.
                 if (cam2Rework)
                 {
                     if (Activate(OutputChannel.Cam2Rework, _config.OutputCoils.Cam2_ReworkDelayMs, _config.OutputCoils.CoilOnDurationMs, "Cam2_Rework", out string? err))
                         activated.Add($"Cam2_Rework@{_config.OutputCoils.Cam2_ReworkCoil}");
+                    else { allOk = false; lastError = err; }
+                }
+                else if (anyReject)
+                {
+                    if (Activate(OutputChannel.Cam234Reject, _config.OutputCoils.Cam234_RejectDelayMs, _config.OutputCoils.CoilOnDurationMs, "Cam234_Reject", out string? err))
+                        activated.Add($"Cam234_Reject@{_config.OutputCoils.Cam234_RejectCoil}");
                     else { allOk = false; lastError = err; }
                 }
             }

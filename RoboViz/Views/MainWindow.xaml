@@ -503,10 +503,14 @@
                                         Width="120" Height="32"
                                         Click="TriggerStart_Click" Background="#FF2E7D32"
                                         Style="{StaticResource ActionButton}"/>
+                                <!-- Stop Trigger button disabled 2026-07-24: reduces exposure to the
+                                     TriggerService Stop()/Dispose() race (bug-review-findings.md #2)
+                                     to the app-close path only. See docs/fix-log.md.
                                 <Button x:Name="BtnTriggerStop" Content="Stop Trigger"
                                         Width="120" Height="32" Margin="10,0,0,0"
                                         Click="TriggerStop_Click" Background="#FF616161"
                                         Style="{StaticResource ActionButton}" IsEnabled="False"/>
+                                -->
                             </StackPanel>
 
                             <TextBlock x:Name="TriggerStatusText" Text="Stopped"

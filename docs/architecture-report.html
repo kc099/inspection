@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RoboViz — Architecture &amp; Onboarding Report</title>
+<style>
+  :root{
+    --bg:#eef1f4;
+    --bg-panel:#ffffff;
+    --bg-inset:#e4e9ed;
+    --ink:#1b2430;
+    --ink-soft:#4b5866;
+    --ink-faint:#7c8894;
+    --border:#c9d2d9;
+    --border-strong:#9aa7b2;
+    --accent:#b85f1c;
+    --accent-ink:#ffffff;
+    --accent-soft:#f2e0cb;
+    --pass:#2f8f4e;
+    --pass-bg:#e3f3e6;
+    --rework:#a56b0d;
+    --rework-bg:#fbedd4;
+    --reject:#bf3b2c;
+    --reject-bg:#fbe4e0;
+    --mono-bg:#e7ecef;
+    --code-ink:#33424f;
+    --shadow:0 1px 2px rgba(20,30,40,.07);
+    --radius:3px;
+    --font-display:"Bahnschrift SemiBold","Bahnschrift","Segoe UI Semibold","Arial Narrow",sans-serif;
+    --font-body:"Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
+    --font-mono:"Cascadia Mono","Consolas","SFMono-Regular",Menlo,monospace;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#12161b; --bg-panel:#181e25; --bg-inset:#1e252d;
+      --ink:#e7ecf0; --ink-soft:#a9b4bd; --ink-faint:#78838d;
+      --border:#2b333c; --border-strong:#3c4650;
+      --accent:#e08a3e; --accent-ink:#1b1206; --accent-soft:#3a2a17;
+      --pass:#5cc37c; --pass-bg:#17281c;
+      --rework:#e3ac4c; --rework-bg:#332711;
+      --reject:#e5695a; --reject-bg:#341a16;
+      --mono-bg:#1e252d; --code-ink:#c7d3dc;
+      --shadow:0 1px 3px rgba(0,0,0,.4);
+    }
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:var(--font-body); font-size:16px; line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+  }
+  h1,h2,h3,h4{ font-family:var(--font-display); font-weight:700; text-wrap:balance; color:var(--ink); }
+  a{ color:var(--accent); }
+  a:focus-visible, button:focus-visible, summary:focus-visible{ outline:2px solid var(--accent); outline-offset:2px; }
+  code, .tag{
+    font-family:var(--font-mono); font-size:.82em; background:var(--mono-bg);
+    color:var(--code-ink); padding:.08em .42em; border-radius:2px; border:1px solid var(--border);
+    white-space:nowrap;
+  }
+  p code, li code, td code{ white-space:normal; }
+
+  .titleblock{
+    border-bottom:1px solid var(--border-strong);
+    background:linear-gradient(180deg, var(--bg-inset), var(--bg));
+    padding:2.6rem clamp(1.25rem,4vw,3rem) 1.4rem;
+  }
+  .titleblock .eyebrow{
+    font-family:var(--font-mono); font-size:.78rem; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--accent); margin:0 0 .6rem;
+  }
+  .titleblock h1{ font-size:clamp(1.7rem,3.6vw,2.5rem); margin:0 0 .4rem; letter-spacing:-.01em; }
+  .titleblock .sub{ color:var(--ink-soft); max-width:62ch; margin:0 0 1.4rem; font-size:1.05rem; }
+  .meta-strip{
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+    border:1px solid var(--border-strong); border-radius:var(--radius); overflow:hidden;
+    background:var(--bg-panel); max-width:960px;
+  }
+  .meta-strip div{ padding:.55rem .85rem; border-right:1px solid var(--border); }
+  .meta-strip div:last-child{ border-right:none; }
+  .meta-strip .k{ font-family:var(--font-mono); font-size:.68rem; text-transform:uppercase; letter-spacing:.08em; color:var(--ink-faint); display:block; }
+  .meta-strip .v{ font-size:.92rem; font-weight:600; }
+
+  .layout{ display:grid; grid-template-columns:250px minmax(0,1fr); gap:0; max-width:1320px; margin:0 auto; }
+  nav.toc{ position:sticky; top:0; align-self:start; max-height:100vh; overflow-y:auto; padding:1.6rem 1rem 2rem 1.4rem; }
+  nav.toc h4{ font-size:.72rem; text-transform:uppercase; letter-spacing:.1em; color:var(--ink-faint); margin:0 0 .6rem; }
+  nav.toc ol{ list-style:none; margin:0; padding:0; counter-reset:toc; }
+  nav.toc li{ counter-increment:toc; margin:.15rem 0; }
+  nav.toc a{
+    display:block; text-decoration:none; color:var(--ink-soft); font-size:.86rem; padding:.28rem .5rem;
+    border-radius:2px; border-left:2px solid transparent;
+  }
+  nav.toc li::before{ content: counter(toc) "  "; font-family:var(--font-mono); color:var(--ink-faint); font-size:.8em; }
+  nav.toc a:hover{ color:var(--accent); background:var(--bg-inset); }
+  main{ min-width:0; padding:1.5rem clamp(1.25rem,4vw,3rem) 5rem; }
+
+  section{ max-width:880px; margin:0 0 3rem; scroll-margin-top:1rem; }
+  section.wide{ max-width:none; }
+  h2{ font-size:1.5rem; padding-bottom:.5rem; border-bottom:1px solid var(--border); margin:0 0 1.1rem; }
+  h2 .num{ color:var(--accent); font-family:var(--font-mono); font-weight:600; margin-right:.5rem; }
+  h3{ font-size:1.12rem; margin:1.6rem 0 .6rem; }
+  p{ margin:.7rem 0; max-width:70ch; }
+  ul, ol{ padding-left:1.3rem; }
+  li{ margin:.35rem 0; }
+
+  .lede{ font-size:1.08rem; color:var(--ink-soft); }
+
+  .note{
+    border:1px solid var(--border); border-left:3px solid var(--accent);
+    background:var(--bg-panel); border-radius:var(--radius); padding:.9rem 1.1rem;
+    margin:1.1rem 0; box-shadow:var(--shadow); max-width:72ch;
+  }
+  .note .lbl{ font-family:var(--font-mono); font-size:.72rem; text-transform:uppercase; letter-spacing:.08em; color:var(--accent); display:block; margin-bottom:.3rem; }
+  .note.warn{ border-left-color:var(--rework); }
+  .note.warn .lbl{ color:var(--rework); }
+
+  .pill{ display:inline-block; font-family:var(--font-mono); font-weight:700; font-size:.75rem; padding:.15em .55em; border-radius:2px; letter-spacing:.02em; }
+  .pill.pass{ background:var(--pass-bg); color:var(--pass); }
+  .pill.rework{ background:var(--rework-bg); color:var(--rework); }
+  .pill.reject{ background:var(--reject-bg); color:var(--reject); }
+
+  .twrap{ overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow); background:var(--bg-panel); }
+  table{ border-collapse:collapse; width:100%; font-size:.9rem; }
+  th, td{ text-align:left; padding:.55rem .75rem; border-bottom:1px solid var(--border); vertical-align:top; }
+  thead th{ background:var(--bg-inset); font-family:var(--font-mono); font-size:.72rem; text-transform:uppercase; letter-spacing:.06em; color:var(--ink-faint); white-space:nowrap; }
+  tbody tr:last-child td{ border-bottom:none; }
+  td.num, th.num{ font-variant-numeric:tabular-nums; font-family:var(--font-mono); }
+
+  /* Mermaid diagrams need a fixed light canvas regardless of page theme,
+     since the embedded mermaid "default" theme assumes dark ink on a light ground. */
+  .sheet{ border:1px solid var(--border-strong); border-radius:var(--radius); background:var(--bg-panel); box-shadow:var(--shadow); margin:1.2rem 0 1.6rem; max-width:none; }
+  .sheet .canvas{ padding:1.1rem 1rem .4rem; overflow-x:auto; background:#fbfbfa; }
+  .sheet .canvas .mermaid{ margin:0; min-width:560px; }
+  .sheet .strip{
+    display:flex; flex-wrap:wrap; gap:.4rem 1.2rem; align-items:center; justify-content:space-between;
+    border-top:1px solid var(--border); background:var(--bg-inset); padding:.55rem 1rem; font-size:.78rem;
+  }
+  .sheet .strip .ttl{ font-weight:700; color:var(--ink); }
+  .sheet .strip .src{ color:var(--ink-faint); font-family:var(--font-mono); }
+  .sheet .strip .src code{ background:transparent; border:none; padding:0; color:var(--ink-soft); }
+
+  .legend{ display:flex; flex-wrap:wrap; gap:1.1rem; font-size:.82rem; color:var(--ink-soft); margin:.6rem 0 1.3rem; }
+  .legend span{ display:inline-flex; align-items:center; gap:.4rem; }
+  .legend i{ width:16px; height:16px; display:inline-block; border:1.5px solid var(--border-strong); flex:none; }
+  .legend i.rect{ border-radius:2px; }
+  .legend i.diamond{ transform:rotate(45deg); width:12px; height:12px; }
+  .legend i.stadium{ border-radius:8px; }
+
+  @media (max-width:760px){ .layout{ grid-template-columns:1fr; } nav.toc{ position:static; max-height:none; padding:1rem clamp(1.25rem,4vw,3rem) 0; } }
+
+  .steps{ list-style:none; padding:0; counter-reset:step; max-width:74ch; }
+  .steps li{ counter-increment:step; position:relative; padding:.15rem 0 .9rem 2.4rem; border-left:1px solid var(--border); margin:0; }
+  .steps li:last-child{ border-left-color:transparent; }
+  .steps li::before{
+    content:counter(step); position:absolute; left:-.95rem; top:0; width:1.9rem; height:1.9rem;
+    background:var(--bg-panel); border:1px solid var(--border-strong); border-radius:50%;
+    display:flex; align-items:center; justify-content:center; font-family:var(--font-mono); font-size:.78rem; font-weight:700; color:var(--accent);
+  }
+  .steps strong{ display:block; margin-bottom:.15rem; }
+
+  dl.glossary{ display:grid; grid-template-columns:max-content 1fr; gap:.4rem 1.2rem; max-width:76ch; }
+  dl.glossary dt{ font-family:var(--font-mono); font-weight:700; color:var(--ink); white-space:nowrap; }
+  dl.glossary dd{ margin:0 0 .5rem; color:var(--ink-soft); }
+
+  footer{ max-width:880px; color:var(--ink-faint); font-size:.82rem; padding-top:1rem; border-top:1px solid var(--border); margin:0 clamp(1.25rem,4vw,3rem) 3rem; }
+
+  ::selection{ background:var(--accent-soft); }
+</style>
+</head>
+<body>
+
+<div class="titleblock">
+  <p class="eyebrow">Architecture &amp; onboarding report</p>
+  <h1>RoboViz — O-Ring / Washer Inspection System</h1>
+  <p class="sub">A plain-English-to-expert walkthrough of how the application is built, what AI models it runs, how work is split across threads, how it talks to cameras and the PLC, and what a new engineer should do first.</p>
+  <div class="meta-strip">
+    <div><span class="k">Repository</span><span class="v">inspection-feature-hardware-trigger</span></div>
+    <div><span class="k">Branch</span><span class="v">migration/modbus-to-http</span></div>
+    <div><span class="k">Platform</span><span class="v">.NET 10 · WPF · Windows x64</span></div>
+    <div><span class="k">Report date</span><span class="v">2026-07-24</span></div>
+  </div>
+</div>
+
+<div class="layout">
+  <nav class="toc">
+    <h4>Contents</h4>
+    <ol>
+      <li><a href="#overview">What this system is</a></li>
+      <li><a href="#stack">Technology stack</a></li>
+      <li><a href="#models">AI &amp; CV models</a></li>
+      <li><a href="#architecture">Component architecture</a></li>
+      <li><a href="#startup">Startup sequence</a></li>
+      <li><a href="#pipeline">Runtime pipeline</a></li>
+      <li><a href="#verdict">Per-camera verdict logic</a></li>
+      <li><a href="#coils">Output decision logic</a></li>
+      <li><a href="#threads">Threads &amp; concurrency</a></li>
+      <li><a href="#comms">Communication channels</a></li>
+      <li><a href="#config">Configuration files</a></li>
+      <li><a href="#drift">Where docs and code disagree</a></li>
+      <li><a href="#onboarding">New developer checklist</a></li>
+      <li><a href="#glossary">Glossary</a></li>
+    </ol>
+  </nav>
+
+  <main>
+
+    <section id="overview">
+      <h2><span class="num">01</span>What this system is</h2>
+      <p class="lede">RoboViz is a Windows desktop application that stands next to a conveyor belt, watches rubber O-rings (and washers) go past on cameras, decides in real time whether each part is good, and tells a machine to physically kick out the bad ones.</p>
+      <p><strong>In plain terms:</strong> a sensor on the conveyor detects a part arriving and fires a signal. That signal directly triggers up to four industrial cameras to take a picture at the instant the part is in view. The software measures the part's shape and runs it through an AI model trained to spot surface defects. Based on the result — <span class="pill pass">PASS</span>, <span class="pill rework">REWORK</span>, or <span class="pill reject">REJECT</span> — it sends a signal to a controller (a PLC or a small networked control board) that operates an air-jet or gate to remove the part from the line.</p>
+      <p>The project is mid-migration: it used to send that outbound signal only over <strong>Modbus RTU</strong> (a serial protocol common on factory floors), and is being moved to also support plain <strong>HTTP</strong> calls to a small networked controller. Both paths exist side by side today, selected by one config value — see <a href="#comms">§10</a>.</p>
+      <div class="note">
+        <span class="lbl">Two physical lines, one app</span>
+        The system is wired for <strong>two independent conveyors</strong> sharing one process: <code>Trigger Group 1</code> is a single camera (CAM 1) on one conveyor; <code>Trigger Group 2</code> is three cameras (CAM 2, 3, 4) on a second conveyor. Each group has its own sensor, its own capture pipeline, and its own output signal — they run fully in parallel and never block each other.
+      </div>
+    </section>
+
+    <section id="stack">
+      <h2><span class="num">02</span>Technology stack</h2>
+      <div class="twrap">
+        <table>
+          <thead><tr><th>Layer</th><th>Technology</th><th>Why</th></tr></thead>
+          <tbody>
+            <tr><td>UI shell</td><td>WPF, .NET 10, C# 14</td><td>Native Windows desktop app; direct access to serial ports, GPU, and the camera vendor SDK.</td></tr>
+            <tr><td>ML inference</td><td>Microsoft.ML.OnnxRuntime.Gpu 1.24.2</td><td>Runs pre-trained models exported to the ONNX format, with NVIDIA CUDA acceleration and automatic CPU fallback.</td></tr>
+            <tr><td>Classical vision</td><td>OpenCvSharp4 4.10</td><td>Background subtraction, contour finding, least-squares circle fitting — no AI involved for basic geometry.</td></tr>
+            <tr><td>GPU acceleration</td><td>NVIDIA CUDA 12.x + cuDNN 9</td><td>Cuts Mask R-CNN inference from ~1–2s (CPU) to a few hundred ms.</td></tr>
+            <tr><td>Camera SDK</td><td>MvCameraControl.Net.Standard 4.4.1 (HikRobot MVS)</td><td>Vendor SDK for GigE / USB machine-vision cameras, including hardware trigger control.</td></tr>
+            <tr><td>Legacy PLC link</td><td>NModbus 3.0.81 + NModbus.Serial</td><td>Modbus RTU master over RS-485 serial — the original, still-supported output path.</td></tr>
+            <tr><td>New PLC link</td><td>System.Net.Http (built-in)</td><td>Plain HTTP POST to a networked controller — the path this branch is migrating toward.</td></tr>
+            <tr><td>Serial transport</td><td>System.IO.Ports 10.0.3</td><td>Underlies the Modbus RTU connection.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="models">
+      <h2><span class="num">03</span>AI &amp; computer-vision models</h2>
+      <p>Three distinct techniques are combined. Two are learned models (ONNX files loaded at startup); one is classical, rule-based computer vision with no learned weights at all.</p>
+      <div class="twrap">
+        <table>
+          <thead><tr><th>Technique</th><th>File</th><th>Input</th><th>Used for</th><th>Runs on</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Mask R-CNN</strong> (combined model)</td>
+              <td><code>Assets/maskrcnn_oring_combined.onnx</code></td>
+              <td>512×384 RGB tensor</td>
+              <td>Defect / surface-anomaly detection — the final PASS/REJECT call, run for <strong>every</strong> camera (1–4).</td>
+              <td>GPU (CUDA), CPU fallback</td>
+            </tr>
+            <tr>
+              <td><strong>YOLO11n-seg</strong> (contour model)</td>
+              <td><code>Assets/yolo11n_seg_contour.onnx</code></td>
+              <td>Full-res frame</td>
+              <td>Reconstructs the ring's inner/outer <em>contours</em> from a segmentation mask, feeding the classical circle-fit math. Always used for CAM 2; used for CAM 1 too when <code>Cam1GeoMethod</code> is <code>"yolo"</code>.</td>
+              <td>CPU (small, &lt;1s load)</td>
+            </tr>
+            <tr>
+              <td><strong>Classical geometry</strong> (no model)</td>
+              <td><code>OringMeasurement.cs</code></td>
+              <td>Full-res frame</td>
+              <td>Background subtraction → threshold → morphology → contour → least-squares circle fit. The original CAM 1 method; still available via <code>Cam1GeoMethod: "opencv"</code>.</td>
+              <td>CPU</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Both learned models are two-class (background vs. defect / ring). The Mask R-CNN model produces bounding boxes, confidence scores, and pixel masks; a detection above <code>score &gt; 0.5</code> is enough to reject a part.</p>
+      <div class="note warn">
+        <span class="lbl">Not currently active</span>
+        The <code>Assets/</code> folder still ships <strong>PatchCore</strong> anomaly-detection models (<code>patchcore_model1/2_*.onnx</code>) and an older, non-combined Mask R-CNN model (<code>maskrcnn_oring.onnx</code>). These are leftovers from an earlier design — there is no <code>PatchCoreDetector.cs</code> in the codebase anymore, and nothing loads those files at runtime. See <a href="#drift">§12</a>.
+      </div>
+    </section>
+
+    <section id="architecture" class="wide">
+      <h2><span class="num">04</span>Component architecture</h2>
+      <p style="max-width:70ch">One process, six main services, talking to hardware on both ends: cameras upstream, a PLC/controller downstream.</p>
+      <div class="legend">
+        <span><i class="rect"></i> process step</span>
+        <span><i class="diamond"></i> decision</span>
+        <span><i class="stadium"></i> external actor / start·end</span>
+      </div>
+      <div class="sheet">
+        <div class="canvas">
+<pre class="mermaid">
+flowchart TB
+    subgraph EXT["External hardware"]
+        SENSOR(["Opto sensor · 24V line"])
+        CAMS(["HikRobot cameras 1–4 on conveyor"])
+        PCB(["PLC / networked controller · 192.168.4.1"])
+    end
+    subgraph APPBOX["RoboViz.exe — WPF process, .NET 10"]
+        UI["MainWindow<br/>MainWindow.xaml.cs"]
+        CM["CameraManager<br/>CameraManager.cs"]
+        TS["TriggerService<br/>TriggerService.cs"]
+        IS["InspectionService<br/>InspectionService.cs"]
+        OCS["OutputCommunicationService<br/>OutputCommunicationService.cs"]
+        MBS["ModbusService<br/>ModbusService.cs"]
+    end
+    SENSOR -->|trigger pulse| CAMS
+    CAMS <-->|MVS SDK, GigE/USB| CM
+    CM -->|WaitForNewFrame / GetLatestFrame| TS
+    UI --> CM
+    UI --> TS
+    UI --> IS
+    TS --> IS
+    TS --> OCS
+    OCS -->|Modbus RTU| MBS
+    MBS <-->|RS-485 serial| PCB
+    OCS -->|HTTP POST /coil| PCB
+</pre>
+        </div>
+        <div class="strip"><span class="ttl">Fig. 1 — Component map</span><span class="src">Sources: MainWindow.xaml.cs · CameraManager.cs · TriggerService.cs · InspectionService.cs · OutputCommunicationService.cs · ModbusService.cs</span></div>
+      </div>
+      <p>Notice <code>InspectionService</code> never talks to hardware directly — it only takes a bitmap in and hands a verdict back. That separation is what lets the same inspection code run whether the frame came from a live camera or a manually loaded test image (the "Analyze" button in the UI).</p>
+    </section>
+
+    <section id="startup" class="wide">
+      <h2><span class="num">05</span>Startup sequence</h2>
+      <p style="max-width:70ch">Everything from process launch to "waiting for the next part" happens in <code>MainWindow.Window_Loaded</code>. Model loading runs off the UI thread so the window stays responsive during GPU warm-up.</p>
+      <div class="sheet">
+        <div class="canvas">
+<pre class="mermaid">
+flowchart TD
+    START(["App launch"]) --> LOADYOLO["Load YOLO contour model on CPU"]
+    LOADYOLO --> LOADBG["Load CAM2 background reference image"]
+    LOADBG --> LOADMRCNN["Load combined Mask R-CNN model"]
+    LOADMRCNN --> GPU{"CUDA + cuDNN<br/>init succeeds?"}
+    GPU -- yes --> WARM["Run 3-pass GPU warm-up"]
+    GPU -- no --> CPU["Fall back to CPU provider"]
+    WARM --> READY["Model ready — Analyze button enabled"]
+    CPU --> READY
+    READY --> ENUM["Enumerate cameras"]
+    ENUM --> SLOTS{"camera_slots.json<br/>exists?"}
+    SLOTS -- yes --> APPLY["Apply saved slot to device mapping"]
+    SLOTS -- no --> DEFAULT["Use default 1:1 mapping"]
+    APPLY --> ARM["Arm cameras in hardware-trigger mode"]
+    DEFAULT --> ARM
+    ARM --> TRIG["Start TriggerService<br/>(producer + consumer per group)"]
+    TRIG --> IDLE(["Idle — waiting for sensor"])
+</pre>
+        </div>
+        <div class="strip"><span class="ttl">Fig. 2 — Startup</span><span class="src">Sources: MainWindow.xaml.cs (Window_Loaded, StartTriggerMode) · CameraSlotConfig.cs · MaskRCNNDetector.cs</span></div>
+      </div>
+      <p>A 3-minute timeout guards the whole load — on a slow PCIe/CPU combination this can legitimately take a while the first time, because cuDNN searches for the fastest convolution algorithm and caches the result (see <code>gpu_init.log</code>).</p>
+    </section>
+
+    <section id="pipeline" class="wide">
+      <h2><span class="num">06</span>Runtime pipeline — sensor fire to output signal</h2>
+      <p style="max-width:70ch">This is the core loop, and it is deliberately staged — the code itself logs <code>[Pipeline-G{group}] STAGE 1</code> through <code>STAGE 6</code>, which this diagram mirrors exactly so the flowchart and the debug log read the same way.</p>
+      <div class="sheet">
+        <div class="canvas">
+<pre class="mermaid">
+flowchart TD
+    S0(["24V sensor fires on conveyor"]) --> S1
+    subgraph STAGE1["STAGE 1 · Sentinel wait"]
+        S1["Camera captures frame in<br/>hardware-trigger mode"] --> S1b["Camera's own grab thread<br/>signals frame arrival"]
+        S1b --> S1c["Producer thread wakes from<br/>WaitForNewFrame(), enqueues TriggerEvent"]
+    end
+    S1c --> Q{"Queue still<br/>accepting events?"}
+    Q -- shutting down --> STOP(["Discard — thread exits"])
+    Q -- yes --> S2
+    subgraph STAGE2["STAGE 2 · Dequeue"]
+        S2["Consumer thread dequeues event"] --> S2b["Set READY_T(n) = 0 (busy)"]
+    end
+    S2b --> RDY{"Cameras streaming AND<br/>armed for hardware trigger?"}
+    RDY -- no --> ABORT["Post empty result —<br/>'Not ready' reason to UI"]
+    RDY -- yes --> S3
+    subgraph STAGE3["STAGE 3 · Frame capture"]
+        S3["For each camera in this group,<br/>ordered by CaptureDelayMs"] --> S3b["Sleep until that camera's<br/>configured delay has elapsed"]
+        S3b --> S3c["GetLatestFrame(), retry<br/>up to 10× / 200ms on miss"]
+    end
+    S3c --> S4
+    subgraph STAGE4["STAGE 4 · Inference"]
+        S4["Parallel.For across cameras —<br/>InspectionService.InspectMaskRCNN()<br/>runs concurrently on the ThreadPool"]
+    end
+    S4 --> S5
+    subgraph STAGE5["STAGE 5 · Publish"]
+        S5["Post results to UI thread<br/>via Dispatcher.BeginInvoke"] --> S5b["Fire-and-forget:<br/>WriteRejectionCoils()"]
+    end
+    S5b --> S6
+    subgraph STAGE6["STAGE 6 · Recover"]
+        S6["Set READY_T(n) = 1<br/>(idle, ready for next part)"]
+    end
+    ABORT --> S6
+    S6 --> S0b(["Back to waiting for sensor"])
+</pre>
+        </div>
+        <div class="strip"><span class="ttl">Fig. 3 — Hardware-trigger pipeline (per trigger group)</span><span class="src">Sources: TriggerService.cs (SentinelWaiterLoop, ConsumerLoop, ProcessTrigger, ProcessTriggerCore)</span></div>
+      </div>
+      <p>Both trigger groups run this entire diagram independently and concurrently — Group 1's STAGE 4 inference does not wait for Group 2's, and vice versa. The <code>READY_T1</code> / <code>READY_T2</code> signal in STAGE 2 / STAGE 6 is what a PLC uses to know "don't send me another part yet, I'm still scoring the last one."</p>
+    </section>
+
+    <section id="verdict" class="wide">
+      <h2><span class="num">07</span>Per-camera verdict logic (inside STAGE 4)</h2>
+      <p style="max-width:70ch">Zooming into a single camera's <code>InspectMaskRCNN()</code> call: geometry is checked first and can short-circuit straight to a verdict before the GPU model ever runs.</p>
+      <div class="sheet">
+        <div class="canvas">
+<pre class="mermaid">
+flowchart TD
+    F(["Captured frame"]) --> SKIP{"SkipGeoMeasurement<br/>for this camera slot?"}
+    SKIP -- "yes (CAM 3, CAM 4)" --> RESIZE
+    SKIP -- "no (CAM 1, CAM 2)" --> METHOD{"Which geometry method?<br/>(Cam1GeoMethod config for CAM1,<br/>always YOLO for CAM2)"}
+    METHOD -- opencv --> GEOCV["Measure(): background-subtract<br/>+ contour + least-squares circle fit"]
+    METHOD -- yolo --> GEOYOLO["MeasureCam2(): YOLO11n-seg<br/>contour reconstruction"]
+    GEOCV --> FOUND{"Ring contour(s)<br/>found?"}
+    GEOYOLO --> FOUND
+    FOUND -- no --> RJ1["REJECT<br/>(fail-safe — nothing slips through)"]
+    FOUND -- yes --> CLIP{"Outer contour touches<br/>the frame edge?"}
+    CLIP -- yes --> RJ2["REJECT — component clipped"]
+    CLIP -- no --> EVAL["Evaluate(): compare 6 metrics<br/>to the active model's thresholds"]
+    EVAL --> REWORKQ{"Any 'rework' metric<br/>out of range?"}
+    REWORKQ -- yes --> RW["REWORK — stop<br/>(shape issue, checked first)"]
+    REWORKQ -- no --> REJECTQ{"Any 'reject' metric<br/>out of range?"}
+    REJECTQ -- yes --> RJ3["REJECT — stop"]
+    REJECTQ -- no --> RESIZE["Resize to 512×384"]
+    RESIZE --> INFER["Mask R-CNN inference (GPU)"]
+    INFER --> DEFECT{"Any detection with<br/>score &gt; 0.5?"}
+    DEFECT -- yes --> RJ4["REJECT — defect overlay drawn"]
+    DEFECT -- no --> PASS["PASS"]
+</pre>
+        </div>
+        <div class="strip"><span class="ttl">Fig. 4 — Verdict decision tree</span><span class="src">Sources: InspectionService.cs (RunGeoEvaluation, InspectMaskRCNN) · ThresholdConfig.cs · OringMeasurement.cs</span></div>
+      </div>
+      <p>The six geometric metrics are outer/inner radius, outer/inner circularity, center distance, and eccentricity. Radius and circularity failures are classified as <span class="pill rework">REWORK</span> (shape is off but the part may be salvageable); center-distance and eccentricity failures are <span class="pill reject">REJECT</span> (structurally unsound). REWORK is checked first, so a part that fails both categories is reported as REWORK.</p>
+    </section>
+
+    <section id="coils" class="wide">
+      <h2><span class="num">08</span>Output decision logic</h2>
+      <p style="max-width:70ch">Once all cameras in a trigger group have a verdict, <code>WriteRejectionCoils()</code> decides which single output signal (if any) to pulse. Group 2 has a configurable tie-break rule for when CAM 2 says REWORK but CAM 3/4 says REJECT at the same time.</p>
+      <div class="sheet">
+        <div class="canvas">
+<pre class="mermaid">
+flowchart TD
+    V(["Verdicts collected for this batch"]) --> G{"Which trigger group?"}
+    G -- "Group 1 (CAM1 only)" --> C1{"CAM1 verdict?"}
+    C1 -- REWORK --> A1["Pulse Cam1_Rework coil"]
+    C1 -- REJECT --> A2["Pulse Cam1_Reject coil"]
+    C1 -- PASS --> N1(["No coil"])
+    G -- "Group 2 (CAM2/3/4)" --> PRI{"ConflictPriority setting"}
+    PRI -- "'reject' (default)" --> R1{"Any of CAM2/3/4<br/>= REJECT?"}
+    R1 -- yes --> A3["Pulse Cam234_Reject coil"]
+    R1 -- no --> R2{"CAM2 = REWORK?"}
+    R2 -- yes --> A4["Pulse Cam2_Rework coil"]
+    R2 -- no --> N2(["No coil"])
+    PRI -- "'rework'" --> W1{"CAM2 = REWORK?"}
+    W1 -- yes --> A5["Pulse Cam2_Rework coil only<br/>(reject suppressed)"]
+    W1 -- no --> W2{"Any of CAM2/3/4<br/>= REJECT?"}
+    W2 -- yes --> A6["Pulse Cam234_Reject coil"]
+    W2 -- no --> N3(["No coil"])
+</pre>
+        </div>
+        <div class="strip"><span class="ttl">Fig. 5 — Output coil selection</span><span class="src">Sources: TriggerService.cs (WriteRejectionCoils) · TriggerModels.cs (OutputCoilConfig)</span></div>
+      </div>
+      <p>Every "pulse" is delay-then-hold-then-release: wait <code>xDelayMs</code>, write <code>true</code>, hold for <code>CoilOnDurationMs</code>, write <code>false</code>. The delay accounts for physical travel time between the camera and the reject mechanism further down the belt. The live config on this branch (<code>Assets/trigger_config.json</code>) has <code>ConflictPriority</code> set to <code>"rework"</code>.</p>
+    </section>
+
+    <section id="threads">
+      <h2><span class="num">09</span>Threads &amp; concurrency</h2>
+      <p>There is <strong>no single fixed thread count</strong> — it scales with how many cameras and trigger groups are configured. What's fixed is the <em>pattern</em>: one dedicated OS thread per camera, one producer and one consumer per trigger group, and everything else borrowed from the shared .NET ThreadPool.</p>
+      <div class="note">
+        <span class="lbl">Typical full deployment — 4 cameras, 2 trigger groups</span>
+        <strong>1</strong> UI thread + up to <strong>4</strong> camera grab threads + <strong>2</strong> sentinel producer threads + <strong>2</strong> consumer threads = <strong>9 dedicated long-lived threads</strong>, plus short-lived ThreadPool tasks and <code>Parallel.For</code> workers spun up per trigger event.
+      </div>
+      <div class="twrap">
+        <table>
+          <thead><tr><th>Thread / task</th><th class="num">Count</th><th>Created in</th><th>Lifetime</th><th>Does what</th></tr></thead>
+          <tbody>
+            <tr><td><strong>UI thread</strong> (WPF Dispatcher)</td><td class="num">1</td><td>Process entry</td><td>Whole app run</td><td>All XAML rendering, button clicks, the 1s clock tick. Never touches cameras or hardware I/O directly — background work reports back to it via <code>Dispatcher.BeginInvoke</code>.</td></tr>
+            <tr><td><code>CamGrab_{slot}</code> / <code>CamGrab_HW_{slot}</code></td><td class="num">0–4</td><td><code>CameraManager.StartStreaming</code> / <code>StartHardwareTrigger</code></td><td>Until <code>StopStreaming()</code></td><td>One per active camera. Blocks on the vendor SDK's <code>GetImageBuffer()</code> call, writes the newest frame into a lock-protected slot, signals any thread waiting on it.</td></tr>
+            <tr><td><code>TriggerProducer_G{n}</code></td><td class="num">0–2</td><td><code>TriggerService.Start</code></td><td>Until <code>Stop()</code></td><td>One per active trigger group ("sentinel waiter"). Blocks on <code>WaitForNewFrame()</code> for that group's designated sentinel camera; when it wakes, enqueues a <code>TriggerEvent</code>.</td></tr>
+            <tr><td><code>TriggerConsumer_G{n}</code></td><td class="num">0–2</td><td><code>TriggerService.Start</code></td><td>Until <code>Stop()</code></td><td>One per active trigger group. Drains that group's event queue, runs the STAGE 2–6 pipeline (Fig. 3) end to end.</td></tr>
+            <tr><td>ThreadPool tasks (<code>Task.Run</code>)</td><td class="num">ephemeral</td><td>Model loading, camera enumeration, READY-coil HTTP writes, reject-coil writes, manual Analyze</td><td>Milliseconds–seconds</td><td>Fire-and-forget work that must not block the UI or the consumer thread — e.g. an HTTP POST to the controller.</td></tr>
+            <tr><td><code>Parallel.For</code> workers</td><td class="num">≤ cameras in group</td><td><code>ProcessTriggerCore</code> (STAGE 4), <code>Analyze_Click</code></td><td>One inference call</td><td>Run per-camera inference concurrently instead of one-after-another. Safe because <code>MaskRCNNDetector</code> uses a <code>ThreadLocal&lt;float[]&gt;</code> buffer and ONNX Runtime's <code>InferenceSession.Run</code> is thread-safe since v1.15.</td></tr>
+            <tr><td>OpenCV / CUDA internal threads</td><td class="num">library-managed</td><td><code>Cv2.SetNumThreads(4)</code></td><td>Process lifetime</td><td>Not app threads, but worth knowing about: OpenCV and the CUDA execution provider each maintain their own internal worker pools, which can oversubscribe a CPU with fewer than ~12 cores when several inspections run in parallel.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Frame handoff between threads never shares a live <code>Bitmap</code> — every read from <code>CameraManager</code> (<code>GetLatestFrame</code>, <code>WaitForNewFrame</code>) returns a fresh copy taken under a per-slot lock, so a grab thread overwriting the "latest frame" can never corrupt a copy another thread is still reading.</p>
+    </section>
+
+    <section id="comms">
+      <h2><span class="num">10</span>Communication channels</h2>
+      <h3>Inbound: camera → app</h3>
+      <p>HikRobot cameras connect over GigE or USB via the vendor's MVS SDK (<code>MvCameraControl.Net.Standard</code>). In hardware-trigger mode, each camera's opto-isolated input line (default <code>Line0</code>) is wired directly to the 24V sensor — the camera itself waits for the electrical pulse and captures the frame in hardware, with no software polling in the loop. The app's job is only to read whatever frame the camera already captured.</p>
+      <h3>Outbound: app → PLC / controller</h3>
+      <p><code>OutputCommunicationService</code> is a thin switch between two transports, chosen by one config field:</p>
+      <div class="twrap">
+        <table>
+          <thead><tr><th></th><th>Modbus (legacy)</th><th>HTTP (this branch's target)</th></tr></thead>
+          <tbody>
+            <tr><td>Config value</td><td><code>CommunicationMode: "modbus"</code></td><td><code>CommunicationMode: "http"</code> — active in the current <code>trigger_config.json</code></td></tr>
+            <tr><td>Wire</td><td>RS-485 over USB serial adapter</td><td>Wi-Fi / Ethernet, plain TCP</td></tr>
+            <tr><td>Protocol</td><td>Modbus RTU, 115200 baud, coil writes (<code>WriteSingleCoil</code>)</td><td>HTTP POST, body <code>"1"</code> or <code>"0"</code>, one URL per logical channel</td></tr>
+            <tr><td>Target</td><td>PLC at a configured COM port / slave ID</td><td>Small networked controller at <code>http://192.168.4.1/&lt;n&gt;</code></td></tr>
+            <tr><td>Timeout handling</td><td>500ms read/write, 1 retry; <code>TryRecover()</code> flushes the bus, <code>TryReconnect()</code> reopens the port</td><td>3s HTTP timeout (short on purpose — a stalled controller must not stall the conveyor loop)</td></tr>
+            <tr><td>Failure behavior</td><td>Coil write fails silently into <code>LastError</code>; the trigger loop is not blocked</td><td>Same — errors are logged (<code>[HTTP-OUT] ... FAILED</code>) but never throw into the pipeline</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Six logical channels exist regardless of transport: <code>ReadyT1</code>, <code>ReadyT2</code> (the busy/idle handshake per conveyor), and four verdict outputs — <code>Cam1Rework</code>, <code>Cam1Reject</code>, <code>Cam234Reject</code>, <code>Cam2Rework</code>. Each maps to either a Modbus coil address or an HTTP URL, configured independently in <code>trigger_config.json</code>.</p>
+      <div class="note">
+        <span class="lbl">Why this branch exists</span>
+        The branch name, <code>migration/modbus-to-http</code>, matches what's in the code: Modbus is fully preserved (nothing was deleted), and HTTP was added alongside it as a selectable transport. The live config on this branch already has HTTP switched on — Modbus is kept as the fallback/rollback path.
+      </div>
+    </section>
+
+    <section id="config">
+      <h2><span class="num">11</span>Configuration files</h2>
+      <div class="twrap">
+        <table>
+          <thead><tr><th>File</th><th>Controls</th></tr></thead>
+          <tbody>
+            <tr><td><code>Assets/trigger_config.json</code></td><td>Communication mode (modbus/http), serial port settings, HTTP endpoint URLs, per-channel coil addresses/delays, conflict priority, geometry method for CAM1.</td></tr>
+            <tr><td><code>Assets/camera_slots.json</code></td><td>Which physical camera device index maps to which display slot (CAM1–4), detector/skip-geo flags, trigger group assignment, per-camera capture delay. Written by the in-app Camera Setup dialog.</td></tr>
+            <tr><td><code>Assets/model1_tuned_thresholds.json</code> / <code>model2_tuned_thresholds.json</code></td><td>Acceptable lo/hi ranges for the 6 geometric metrics, per product model. Only 6 of the ~18 fields present are actually read.</td></tr>
+            <tr><td><code>Assets/model*_3001/3002_measurements_stats.csv</code></td><td>The threshold source actually loaded by <code>InspectionService</code> today (per trigger-group, per model) — supersedes the JSON files above in the current code path.</td></tr>
+            <tr><td><code>Assets/maskrcnn_oring_combined.onnx</code></td><td>The active defect-detection model, loaded once at startup.</td></tr>
+            <tr><td><code>Assets/yolo11n_seg_contour.onnx</code></td><td>The active geometry-contour model.</td></tr>
+            <tr><td><code>gpu_init.log</code></td><td>Not a config file — a fresh diagnostic log written every startup by <code>MaskRCNNDetector.LogDiag</code>. First place to look when GPU init or a trigger cycle misbehaves.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="drift">
+      <h2><span class="num">12</span>Where the existing docs and the code disagree</h2>
+      <p>This repository already contains <code>README.md</code>, <code>RoboViz/ARCHITECTURE.md</code>, and <code>docs/hardware-trigger-architecture.md</code>. They're useful for history, but a couple of load-bearing claims in them no longer match what's on disk. Worth knowing before trusting them at face value:</p>
+      <ul>
+        <li><strong>PatchCore is documented but not present.</strong> <code>ARCHITECTURE.md</code> describes a dual-detector design (Mask R-CNN on CAM1/3, PatchCore on CAM2/4). There is no <code>PatchCoreDetector.cs</code> in the codebase — every camera now runs the same combined Mask R-CNN model.</li>
+        <li><strong>Geometry for CAM2 changed methods.</strong> <code>PERFORMANCE_ANALYSIS.md</code> documents a slow, CPU-bound adaptive-threshold pipeline for CAM2 (~1.5s) and proposes tuning its block size. The current code instead replaced that entire method with the GPU-friendly YOLO11n-seg contour model (<code>MeasureCam2</code>) — the bottleneck it describes should no longer exist in this form.</li>
+        <li><strong>README's "4-camera Parallel.For batch" describes the manual test path, not the live path.</strong> The live hardware-trigger pipeline (Fig. 3) is a producer/consumer design per trigger group, added after that README section was written. The old description still applies to the "Analyze" button with a loaded test image.</li>
+        <li><strong><code>docs/hardware-trigger-architecture.md</code> is the most current</strong> of the three and matches the code closely — it documents exactly the sentinel-waiter + consumer design this report also describes.</li>
+      </ul>
+      <div class="note warn">
+        <span class="lbl">Recommendation</span>
+        Update or retire <code>ARCHITECTURE.md</code> and the CAM2-performance section of <code>PERFORMANCE_ANALYSIS.md</code> the next time either area is touched, so a future reader doesn't go looking for <code>PatchCoreDetector.cs</code> or tune an AdaptiveThreshold call that no longer runs.
+      </div>
+    </section>
+
+    <section id="onboarding">
+      <h2><span class="num">13</span>New developer checklist</h2>
+      <ol class="steps">
+        <li><strong>Install the toolchain.</strong> .NET 10 SDK, an NVIDIA GPU driver (572.xx+ for Blackwell / 528.xx+ for Ada / 472.xx+ for Ampere), CUDA Toolkit 12.4+, and cuDNN 9 (easiest via <code>pip install nvidia-cudnn-cu12</code>). Full detail in <code>README.md</code>.</li>
+        <li><strong>Install the HikRobot MVS SDK</strong> if you'll connect real cameras — the app expects its runtime DLLs at <code>C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64</code> (configurable via <code>CameraManager.MvsRuntimePath</code>).</li>
+        <li><strong>Build and run once with no hardware attached.</strong> <code>cd RoboViz &amp;&amp; dotnet build &amp;&amp; dotnet run</code>, or open <code>RoboViz.sln</code> in Visual Studio 2022 17.14+. The app should still load its models and reach "Model ready" even with zero cameras found — camera enumeration failures are non-fatal.</li>
+        <li><strong>Exercise the pipeline without any hardware</strong> using <em>Load Image</em> then <em>Analyze</em> in the UI — this drives the exact same <code>InspectionService.InspectMaskRCNN()</code> code as the live trigger path (Fig. 4), just on a static file instead of a camera frame, and writes outputs through whichever transport is configured.</li>
+        <li><strong>Read the source in this order</strong> — each file assumes the previous one: <code>InspectionService.cs</code> → <code>ThresholdConfig.cs</code> → <code>OringMeasurement.cs</code> → <code>YoloContourDetector.cs</code> → <code>MaskRCNNDetector.cs</code> → <code>CameraManager.cs</code> → <code>TriggerService.cs</code> → <code>OutputCommunicationService.cs</code> / <code>ModbusService.cs</code> → <code>MainWindow.xaml.cs</code>.</li>
+        <li><strong>Understand the two config files that make this deployment-specific:</strong> <code>Assets/trigger_config.json</code> (comms mode, controller address, coil timing) and <code>Assets/camera_slots.json</code> (which physical camera is which). Both are plain JSON and safe to hand-edit or regenerate from the in-app dialogs.</li>
+        <li><strong>Know your two debug surfaces.</strong> <code>gpu_init.log</code> (rewritten every launch) for model/GPU problems; the Visual Studio Debug Output window for everything else — trigger-cycle traces are tagged <code>[Pipeline-G{n}] STAGE n</code>, HTTP writes are tagged <code>[HTTP-OUT]</code>, Modbus is tagged <code>[Modbus]</code>.</li>
+        <li><strong>Before touching the output/coil logic</strong>, re-read §8 and confirm which <code>ConflictPriority</code> the target site actually wants — it changes real machine behavior on the line, not just a UI label.</li>
+        <li><strong>If asked to "finish the HTTP migration,"</strong> check first whether the ask is code (it already works end-to-end) or documentation (README/ARCHITECTURE still describe Modbus as primary — see §12) or operational (flipping <code>CommunicationMode</code> and confirming the controller's endpoints match <code>HttpOutputs</code> in <code>trigger_config.json</code>).</li>
+      </ol>
+    </section>
+
+    <section id="glossary">
+      <h2><span class="num">14</span>Glossary</h2>
+      <dl class="glossary">
+        <dt>ONNX</dt><dd>A common file format for trained AI models, so they can run outside the framework (PyTorch, etc.) that trained them.</dd>
+        <dt>CUDA / cuDNN</dt><dd>NVIDIA's GPU programming platform (CUDA) and its deep-learning acceleration library (cuDNN). Together they let the Mask R-CNN model run in milliseconds instead of seconds.</dd>
+        <dt>Mask R-CNN</dt><dd>A neural network architecture that finds objects in an image <em>and</em> outlines their exact pixel shape (a "mask"), not just a bounding box.</dd>
+        <dt>YOLO / YOLO-seg</dt><dd>A fast object-detection network family; the "-seg" variant also produces a pixel mask per detection, which this app converts into a geometric contour.</dd>
+        <dt>Modbus RTU</dt><dd>A decades-old, very common industrial protocol for talking to PLCs over a simple serial cable (RS-485). Data points are addressed as numbered "coils" (on/off) or "registers" (numeric).</dd>
+        <dt>RS-485</dt><dd>The electrical cabling standard Modbus RTU typically runs over — a twisted pair, tolerant of factory-floor electrical noise over long cable runs.</dd>
+        <dt>PLC</dt><dd>Programmable Logic Controller — the ruggedized industrial computer that actually operates motors, air-jets, and gates on the physical line.</dd>
+        <dt>GigE camera</dt><dd>A machine-vision camera that streams images over a Gigabit Ethernet cable, as opposed to USB.</dd>
+        <dt>Hardware trigger</dt><dd>A camera mode where an electrical pulse on a dedicated input pin — not software — tells the camera exactly when to expose a frame. Removes software/network jitter from the capture timing.</dd>
+        <dt>Opto-isolated input</dt><dd>An electrically isolated input pin (via an opto-coupler) used for the trigger signal, protecting the camera's electronics from voltage spikes on the sensor line.</dd>
+        <dt>Thread vs. Task</dt><dd>A <em>thread</em> here is a dedicated, named OS thread that lives for the whole app run (e.g. a camera grab thread). A <em>task</em> (<code>Task.Run</code>) is short-lived work borrowed from the shared .NET ThreadPool and returned when done.</dd>
+        <dt>Producer / consumer</dt><dd>A concurrency pattern where one thread ("producer") only adds work items to a queue, and a separate thread ("consumer") only takes items off and processes them — used here so a slow inspection never causes a missed sensor trigger.</dd>
+        <dt>Coil</dt><dd>Modbus terminology for a single on/off output bit — e.g. "reject coil" is the bit a PLC watches to know whether to fire the reject mechanism.</dd>
+        <dt>Dispatcher (WPF)</dt><dd>WPF's mechanism for safely running code on the UI thread from a background thread — required because UI elements can only be touched by the thread that created them.</dd>
+      </dl>
+    </section>
+
+  </main>
+</div>
+
+<footer>
+  Compiled from the state of <code>ARCHITECTURE.md</code>, <code>README.md</code>, <code>docs/hardware-trigger-architecture.md</code>, <code>PERFORMANCE_ANALYSIS.md</code>, and a direct read of the C# source under <code>RoboViz/</code> on branch <code>migration/modbus-to-http</code>. Where the docs and the code disagreed, the code won — see §12 for specifics. Diagrams render via <a href="https://mermaid.js.org" target="_blank" rel="noopener">Mermaid</a>, loaded from a CDN — open this file with an internet connection for the flowcharts to draw; all other content works fully offline.
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({ startOnLoad: true, theme: "default", securityLevel: "loose" });
+</script>
+</body>
+</html>
