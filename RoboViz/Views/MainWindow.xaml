@@ -227,6 +227,11 @@
                                       Content="Show Overlay" IsChecked="False"
                                       Foreground="#FFC8C8CD" FontFamily="{StaticResource Montserrat}"
                                       FontSize="13" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkSaveFrames"
+                                      Content="Save Frames" IsChecked="False"
+                                      Checked="ChkSaveFrames_Changed" Unchecked="ChkSaveFrames_Changed"
+                                      Foreground="#FFC8C8CD" FontFamily="{StaticResource Montserrat}"
+                                      FontSize="13" VerticalAlignment="Center" Margin="16,0,0,0"/>
                             <TextBlock Text="CAMERAS" FontFamily="{StaticResource Montserrat}"
                                        FontSize="11" FontWeight="Bold" Foreground="#FF6E6E76"
                                        VerticalAlignment="Center" Margin="24,0,8,0"/>

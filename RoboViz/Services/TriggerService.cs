@@ -22,6 +22,7 @@ public class TriggerService : IDisposable
     private readonly TriggerConfig _config;
     private readonly CameraSlotConfig[] _cameraSlots;
     private readonly Action<TriggerResultEvent> _onResult;
+    private readonly FrameSaver? _frameSaver;
 
     // One queue + one consumer per trigger group, so groups process in parallel.
     private readonly Dictionary<int, BlockingCollection<TriggerEvent>> _queues = [];
@@ -37,6 +38,7 @@ public class TriggerService : IDisposable
     /// <param name="config">Trigger configuration from file.</param>
     /// <param name="cameraSlots">Per-camera configuration (detector, trigger group, delay).</param>
     /// <param name="onResult">Callback invoked on the consumer thread with results (caller must marshal to UI).</param>
+    /// <param name="frameSaver">Optional background archiver for captured frames (null = never save).</param>
     /// <param name="onPollStatus">Optional callback invoked every poll cycle with read status (caller must marshal to UI).</param>
     public TriggerService(
         OutputCommunicationService outputs,
@@ -45,7 +47,8 @@ public class TriggerService : IDisposable
         TriggerConfig config,
         CameraSlotConfig[] cameraSlots,
         Action<TriggerResultEvent> onResult,
-        Action<TriggerPollStatus>? onPollStatus = null)
+        Action<TriggerPollStatus>? onPollStatus = null,
+        FrameSaver? frameSaver = null)
     {
         _outputs = outputs;
         _cameras = cameras;
@@ -53,6 +56,7 @@ public class TriggerService : IDisposable
         _config = config;
         _cameraSlots = cameraSlots;
         _onResult = onResult;
+        _frameSaver = frameSaver;
         _ = onPollStatus; // Poll callback retained in the public signature for backward compatibility.
 
         string camStatus = cameras == null ? "NULL" : (cameras.IsStreaming ? "streaming" : "initialized");
@@ -406,6 +410,11 @@ public class TriggerService : IDisposable
         var totalCaptureMs = (DateTime.Now - tCaptureStart).TotalMilliseconds;
         Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 3 — All frames captured in {totalCaptureMs:F1}ms | per-cam: [{string.Join(", ", frameCaptureTimes.Select(t => $"{t}ms"))}]");
 
+        // Optional frame archiving: copy pixels now (~1-3 ms/frame, only when enabled) so the
+        // FrameSaver thread never touches a Bitmap that inference is using. Encoding + disk I/O
+        // happen on the FrameSaver thread after the snapshots are queued below.
+        var saveSnapshots = _frameSaver?.Enabled == true ? FrameSaver.Snapshot(frames) : null;
+
         // Run inference on captured frames.
         // Inferences run in PARALLEL across slots:
         //   • MaskRCNNDetector uses a ThreadLocal<float[]> input buffer and ORT's
@@ -424,29 +433,40 @@ public class TriggerService : IDisposable
 
         Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — Starting parallel inference on {n} camera(s) at {tInspStart:HH:mm:ss.fff}");
 
-        Parallel.For(0, n, i =>
+        try
         {
-            if (frames[i] == null)
+            Parallel.For(0, n, i =>
             {
-                Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotsForTrigger[i].Slot + 1}: SKIPPED (frame is null)");
-                return;
-            }
-            var slotCfg = slotsForTrigger[i];
+                if (frames[i] == null)
+                {
+                    Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotsForTrigger[i].Slot + 1}: SKIPPED (frame is null)");
+                    return;
+                }
+                var slotCfg = slotsForTrigger[i];
 
-            Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotCfg.Slot + 1}: inference START ({frames[i]!.Width}x{frames[i]!.Height}px, skipGeo={slotCfg.SkipGeoMeasurement})");
-            var swInspect = Stopwatch.StartNew();
-            var result = _inspection.InspectMaskRCNN(frames[i]!, triggerGroup,
-                slotCfg.SkipGeoMeasurement, slot: slotCfg.Slot);
-            long inspectMs = swInspect.ElapsedMilliseconds;
+                Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotCfg.Slot + 1}: inference START ({frames[i]!.Width}x{frames[i]!.Height}px, skipGeo={slotCfg.SkipGeoMeasurement})");
+                var swInspect = Stopwatch.StartNew();
+                var result = _inspection.InspectMaskRCNN(frames[i]!, triggerGroup,
+                    slotCfg.SkipGeoMeasurement, slot: slotCfg.Slot);
+                long inspectMs = swInspect.ElapsedMilliseconds;
 
-            perCamTimes[i] = inspectMs;
-            resultsByIdx[i] = result;
+                perCamTimes[i] = inspectMs;
+                resultsByIdx[i] = result;
 
-            Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotCfg.Slot + 1}: inference DONE in {inspectMs}ms => verdict={result.Verdict}" +
-                $" | geo={result.GeoMs}ms infer={result.InferenceMs}ms | defect={result.HasDefect} topScore={result.TopScore:F3}" +
-                (result.FailReasons.Count > 0 ? $" | reasons=[{string.Join(", ", result.FailReasons)}]" : "") +
-                (result.ErrorMessage != null ? $" | ERROR: {result.ErrorMessage}" : ""));
-        });
+                Debug.WriteLine($"[Pipeline-G{triggerGroup}] STAGE 4 — CAM {slotCfg.Slot + 1}: inference DONE in {inspectMs}ms => verdict={result.Verdict}" +
+                    $" | geo={result.GeoMs}ms infer={result.InferenceMs}ms | defect={result.HasDefect} topScore={result.TopScore:F3}" +
+                    (result.FailReasons.Count > 0 ? $" | reasons=[{string.Join(", ", result.FailReasons)}]" : "") +
+                    (result.ErrorMessage != null ? $" | ERROR: {result.ErrorMessage}" : ""));
+            });
+        }
+        finally
+        {
+            // Queued even if inference threw, so error frames are kept for diagnosis.
+            if (saveSnapshots != null)
+                _frameSaver!.Enqueue(saveSnapshots, trigger.Timestamp, triggerGroup,
+                    slotsForTrigger.Select(c => c.Slot).ToArray(),
+                    resultsByIdx.Select(r => r?.Verdict ?? "ERROR").ToArray());
+        }
 
         // Re-assemble ordered output lists, skipping slots whose frame was null.
         var resultList = new System.Collections.Generic.List<InspectionResult>(n);

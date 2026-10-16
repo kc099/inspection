@@ -25,6 +25,9 @@ namespace RoboViz
         private CameraManager? _cameraManager;
         private bool _isStreaming;
 
+        // Background archiver for every triggered frame; toggled by the "Save Frames" checkbox.
+        private readonly FrameSaver _frameSaver = new();
+
         private System.Windows.Controls.Image[] _imageDisplays = null!;
         private TextBlock[] _verdictLabels = null!;
         private TextBlock[] _scoreLabels = null!;
@@ -375,7 +378,8 @@ namespace RoboViz
                         Debug.WriteLine("[MainWindow] UI: Creating TriggerService...");
                         _triggerService = new TriggerService(
                             outputTransport, _cameraManager, _service, config, _cameraSlots,
-                            result => Dispatcher.BeginInvoke(() => OnTriggerResult(result)));
+                            result => Dispatcher.BeginInvoke(() => OnTriggerResult(result)),
+                            frameSaver: _frameSaver);
 
                         // Only arm cameras if at least one slot has a valid device assigned.
                         bool anyCameraAssigned = _cameraSlots.Any(c => c.DeviceIndex >= 0);
@@ -1050,9 +1054,17 @@ namespace RoboViz
                 App.RemoveAutoStart();
         }
 
+        private void ChkSaveFrames_Changed(object sender, RoutedEventArgs e)
+        {
+            _frameSaver.Enabled = ChkSaveFrames.IsChecked == true;
+            ChkSaveFrames.ToolTip = _frameSaver.RootFolder;
+            MaskRCNNDetector.LogDiag($"[FrameSaver] {(_frameSaver.Enabled ? "ON" : "OFF")} -> {_frameSaver.RootFolder}");
+        }
+
         protected override void OnClosed(EventArgs e)
         {
             _triggerService?.Dispose();
+            _frameSaver.Dispose(); // flush queued frames (up to 5 s)
             _outputService?.Dispose();
             _cameraManager?.Dispose();
             _modbus?.Dispose();
@@ -1198,8 +1210,11 @@ namespace RoboViz
                 ? $"coils: {evt.CoilsActivated}"
                 : (evt.CoilsActivated != null ? $"coil error: {evt.ModbusError}" : (evt.ModbusError ?? "no coil needed"));
             string verdicts = string.Join("/", evt.Results.Select(r => r.Verdict));
+            string saveInfo = _frameSaver.Enabled
+                ? $" | saved {_frameSaver.SavedCount}, dropped {_frameSaver.DroppedCount}"
+                : "";
             TriggerStatusText.Text =
-                $"{pair}: {verdicts} | {evt.BatchMs}ms | {modbusInfo}";
+                $"{pair}: {verdicts} | {evt.BatchMs}ms | {modbusInfo}{saveInfo}";
             TriggerStatusText.Foreground = ReadyGreen;
         }
     }
