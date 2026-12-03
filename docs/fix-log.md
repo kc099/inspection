@@ -4,6 +4,22 @@ A running, dated record of changes made in response to items tracked in [`docs/b
 
 ---
 
+## 2026-12-03 <a id="2026-12-03-5"></a>
+
+### Repository: `camera_slots.json` is in git
+
+- `RoboViz/Assets/camera_slots.json` is no longer ignored (entry 2026-12-03-3 had made it per-PC). It holds the line's
+  settings: which camera is in which slot, trigger group, the in-camera trigger delay of each camera (CAM1 580 ms,
+  CAM2 870 ms, CAM3 / CAM4 890 ms) and exposure / gain / gamma. Without it a fresh clone started with no camera assigned,
+  trigger delays 0 and no exposure settings until the camera setup dialog was confirmed.
+- Committed content: the line's file of 2026-12-01 (from the dev PC's `bin\Debug` copy, identical to `bin\Release`). It
+  has no camera serial numbers yet (`DeviceSerial`), so the cameras are matched by enumeration position until Start Stream
+  -> Start is confirmed once; that saves the serials (and fills in the exposure of CAM2 / CAM4) into the file.
+- The file changes on the line when the camera setup is confirmed. Commit it from the line PC after such a change, so
+  git keeps the line's current settings. `ui_state.json` (selected model) stays ignored.
+
+---
+
 ## 2026-12-03 <a id="2026-12-03-4"></a>
 
 ### Model: Mask R-CNN v9 replaces v8

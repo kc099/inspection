@@ -1,0 +1,62 @@
+[
+  {
+    "Slot": 0,
+    "DeviceIndex": 2,
+    "Detector": "MaskRCNN",
+    "SkipGeoMeasurement": false,
+    "TriggerGroup": 1,
+    "CaptureDelayMs": 0,
+    "TriggerSource": "Line0",
+    "TriggerDelayUs": 580000,
+    "CameraSettings": {
+      "ExposureAuto": "Off",
+      "ExposureTime": 2500,
+      "GainAuto": "Off",
+      "Gain": 3.0156,
+      "BlackLevel": 240,
+      "GammaEnable": false,
+      "DigitalShift": 0.0117,
+      "Sharpness": 10,
+      "AcquisitionFrameRateEnable": true,
+      "AcquisitionFrameRate": 10
+    }
+  },
+  {
+    "Slot": 1,
+    "DeviceIndex": 3,
+    "Detector": "MaskRCNN",
+    "SkipGeoMeasurement": false,
+    "TriggerGroup": 2,
+    "CaptureDelayMs": 0,
+    "TriggerSource": "Line0",
+    "TriggerDelayUs": 870000
+  },
+  {
+    "Slot": 2,
+    "DeviceIndex": 1,
+    "Detector": "MaskRCNN",
+    "SkipGeoMeasurement": true,
+    "TriggerGroup": 2,
+    "CaptureDelayMs": 0,
+    "TriggerSource": "Line0",
+    "TriggerDelayUs": 890000,
+    "CameraSettings": {
+      "GainAuto": "Off",
+      "Gain": 12.0265,
+      "BlackLevel": 240,
+      "GammaEnable": false,
+      "DigitalShift": 0.0117,
+      "Sharpness": 10
+    }
+  },
+  {
+    "Slot": 3,
+    "DeviceIndex": 0,
+    "Detector": "MaskRCNN",
+    "SkipGeoMeasurement": true,
+    "TriggerGroup": 2,
+    "CaptureDelayMs": 0,
+    "TriggerSource": "Line0",
+    "TriggerDelayUs": 890000
+  }
+]

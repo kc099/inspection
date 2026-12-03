@@ -116,7 +116,8 @@ If `git pull` refuses because of local changes, copy the files it names somewher
 `git fetch origin` and `git reset --hard origin/main` (this discards local edits to files that are in git).
 
 `trigger_config.json`, `camera_slots.json` and `ui_state.json` are read from `RoboViz/Assets` next to `RoboViz.slnx`,
-not from `bin` (`docs/fix-log.md`, 2026-12-03). `camera_slots.json` and `ui_state.json` belong to each PC and are not in git.
+not from `bin` (`docs/fix-log.md`, 2026-12-03). `trigger_config.json` and `camera_slots.json` (the line's cameras, trigger
+delays and exposure) are in git; `ui_state.json` (the selected model) is not.
 
 ## Project Files
 
