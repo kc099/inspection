@@ -4,6 +4,39 @@ A running, dated record of changes made in response to items tracked in [`docs/b
 
 ---
 
+## 2026-12-03 <a id="2026-12-03-4"></a>
+
+### Model: Mask R-CNN v9 replaces v8
+
+`RoboViz/Assets/maskrcnn_oring_combined.onnx` and `maskrcnn_oring_combined_op15.onnx` (the same file, Git LFS)
+
+- v9 is v8's pipeline and settings, trained on v8's data plus 452 newly labelled side views of the 2026-12-01 session
+  (Model 1 CAM3 60 / CAM4 66, Model 2 CAM3 153 / CAM4 173): 2116 images, 1247 with defect masks, 869 good. v8's
+  train / validation split was kept, so both models are compared on images neither was trained on. Training run (dev PC):
+  `F:\standard elastomers\yolo_training\maskrcnn\dataset\runs_gui\20261203_144246_se_data_v9`, best epoch 36.
+  sha256 `9f5a0452e2e696aa399fe81a8ec387c252ec5567197bbc50a82e2f3d6d83ce27`.
+- Validation images, threshold 0.5, `MinDefectAreaPx` 80:
+
+  | | v9 | v8 |
+  |---|---|---|
+  | defect images found | 224 of 238 | 208 of 238 |
+  | – side views (CAM3/CAM4) | 143 of 149 | 128 of 149 |
+  | – top views (CAM1/CAM2) | 81 of 89 | 80 of 89 |
+  | good images flagged | 27 of 191 | 23 of 191 |
+
+  With the threshold set so both give the same number of false alarms, v9 finds more side-view defects (v9 at 0.6:
+  142 found, 11 of 85 good side views flagged; v8 at 0.5: 128 found, 12 flagged). Top views: equal.
+- Not measured: false alarms on good parts of the 2026-12-01 session (current camera settings). No good images of that
+  session exist yet.
+- Verification: ONNX export check all PASS (contract, opset 15, CUDA, 0 of 80 verdicts differ from PyTorch).
+  RoboViz.Bench (this repository's C# pipeline, with v9) against the Python evaluation on 1044 images of
+  `E:\StandardElastomersData`: 1034 verdicts agree. The 10 differences are good CAM3/CAM4 images scoring 0.42-0.58
+  (RoboViz's 4x4 bin rounds down), 5 in each direction.
+- v8 (md5 `8729292e...`) is in commit 37c2072 and, on the dev PC, in
+  `E:\inspection-feature-hardware-trigger_backups\RoboViz\Assets\backup_2026-12-03_before_v9`.
+
+---
+
 ## 2026-12-03 <a id="2026-12-03-3"></a>
 
 ### Repository: models in Git LFS, per-PC files ignored, backups moved out
