@@ -37,7 +37,7 @@ public class MaskRCNNDetector : IDisposable
     private delegate int CudaRuntimeGetVersionFn(out int version);
     private delegate ulong CudnnGetVersionFn();
 
-    /// <summary>The ONNX file actually loaded (may be the opset-15 variant of the requested model).</summary>
+    /// <summary>File name of the ONNX model loaded (exactly the path given to the constructor).</summary>
     public string ModelFile { get; private set; } = string.Empty;
 
     public MaskRCNNDetector(string modelPath, bool useGpu = true, IProgress<string>? progress = null)
@@ -48,7 +48,7 @@ public class MaskRCNNDetector : IDisposable
         // Fresh diagnostic log each startup
         try { File.WriteAllText(DiagLogPath, $"=== MaskRCNNDetector GPU Init  {DateTime.Now:O} ===\n"); } catch { }
 
-        modelPath = ResolveModelPath(modelPath, useGpu);
+        LogModelChoice(modelPath);
         ModelFile = Path.GetFileName(modelPath);
 
         if (useGpu)
@@ -500,23 +500,22 @@ public class MaskRCNNDetector : IDisposable
     // ─── Model selection ───────────────────────────────────────────────
 
     /// <summary>
-    /// Prefer "&lt;name&gt;_op15.onnx" next to the requested model when running on the GPU.
-    /// torchvision exports RoiAlign at opset 16+, which ONNX Runtime's CUDA provider does not implement, so with
-    /// the original opset-17 file all 8 RoiAlign nodes run on the CPU (plus 51 CPU&lt;-&gt;GPU copies): ~190 ms per
-    /// inference vs ~90 ms for the opset-15 copy, with identical detections (tools/convert_maskrcnn_opset15.py).
+    /// The model is loaded from exactly the path given (Assets\maskrcnn_oring_combined.onnx), so the file that is
+    /// deployed is the file that runs. It must be ONNX opset 15 or lower: torchvision exports RoiAlign at opset 16+,
+    /// which ONNX Runtime's CUDA provider does not implement, so such a file runs all 8 RoiAlign nodes on the CPU
+    /// (plus 51 CPU&lt;-&gt;GPU copies): ~190 ms per inference instead of ~90 ms. The trainer exports opset 15 directly
+    /// (yolo_training/maskrcnn deploy_tests/test_onnx_export.py checks it); tools/convert_maskrcnn_opset15.py converts
+    /// an older opset-17 file.
+    /// Until 2026-12-03 RoboViz loaded "&lt;name&gt;_op15.onnx" instead whenever that file existed, so a model copied over
+    /// only the plain name was never used. A leftover _op15 file is now ignored and only logged.
     /// </summary>
-    public static string ResolveModelPath(string modelPath, bool useGpu)
+    private static void LogModelChoice(string modelPath)
     {
-        string op15 = Path.Combine(Path.GetDirectoryName(modelPath) ?? "",
+        LogDiag($"[Model] Using {Path.GetFileName(modelPath)}");
+        string oldOp15 = Path.Combine(Path.GetDirectoryName(modelPath) ?? "",
             Path.GetFileNameWithoutExtension(modelPath) + "_op15.onnx");
-        if (useGpu && File.Exists(op15))
-        {
-            LogDiag($"[Model] Using GPU-optimised opset-15 model: {Path.GetFileName(op15)}");
-            return op15;
-        }
-        LogDiag($"[Model] Using {Path.GetFileName(modelPath)}" +
-                (useGpu ? $" ({Path.GetFileName(op15)} not found - RoiAlign will run on the CPU; see tools/convert_maskrcnn_opset15.py)" : ""));
-        return modelPath;
+        if (File.Exists(oldOp15))
+            LogDiag($"[Model] {Path.GetFileName(oldOp15)} is not used any more (ignored; it can be deleted)");
     }
 
     // ─── Inference ─────────────────────────────────────────────────────

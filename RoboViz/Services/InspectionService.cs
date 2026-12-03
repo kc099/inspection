@@ -44,7 +44,7 @@ public class InspectionService : IDisposable
     private long _lastMismatchLogTicks;
 
     public string ActiveProvider => _maskrcnn.ActiveProvider;
-    /// <summary>Mask R-CNN ONNX file in use (the opset-15 variant when available).</summary>
+    /// <summary>Mask R-CNN ONNX file in use (Assets\maskrcnn_oring_combined.onnx).</summary>
     public string ModelFile => _maskrcnn.ModelFile;
     public string? GpuError => _maskrcnn.GpuError;
     public string CurrentModel => _limits.Selected;

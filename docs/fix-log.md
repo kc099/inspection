@@ -4,6 +4,26 @@ A running, dated record of changes made in response to items tracked in [`docs/b
 
 ---
 
+## 2026-12-03 <a id="2026-12-03-6"></a>
+
+### Change: one model file - `maskrcnn_oring_combined_op15.onnx` removed
+
+`Services/MaskRCNNDetector.cs`, `Services/InspectionService.cs` (comment), `RoboViz.csproj`, `.gitignore`
+
+- *Was:* start-up required `Assets\maskrcnn_oring_combined.onnx` to exist, but `MaskRCNNDetector.ResolveModelPath` then
+  loaded `maskrcnn_oring_combined_op15.onnx` whenever that file existed (also after a fall-back to the CPU). The `_op15`
+  copy was made by `tools/convert_maskrcnn_opset15.py` for the first models, exported at opset 17, whose RoiAlign
+  cannot run on ONNX Runtime's GPU provider. Since v3 the trainer exports opset 15 directly, so both names held the same
+  file. The flaw: a new model copied over only `maskrcnn_oring_combined.onnx` - the name start-up checks - was never
+  used, with no warning; and every build folder carried the model twice (2 x 168 MB).
+- *Now:* RoboViz loads exactly `Assets\maskrcnn_oring_combined.onnx`. The `_op15` file is deleted from the repository
+  and no longer copied by the build. A leftover `_op15` file (for example in an old `bin` folder) is ignored and only
+  named in `gpu_init.log`. To deploy a model, copy it over `maskrcnn_oring_combined.onnx`; it must be opset 15 or lower
+  (the trainer's export is; `test_onnx_export.py` checks it).
+- Speed unchanged: the deployed v9 file is opset 15, so RoiAlign stays on the GPU.
+
+---
+
 ## 2026-12-03 <a id="2026-12-03-5"></a>
 
 ### Repository: `camera_slots.json` is in git

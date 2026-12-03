@@ -9,7 +9,6 @@ RoboViz/Assets/background.bmp
 # Models: only the ones RoboViz loads are in git, stored with Git LFS (see .gitattributes)
 RoboViz/Assets/*.onnx
 !RoboViz/Assets/maskrcnn_oring_combined.onnx
-!RoboViz/Assets/maskrcnn_oring_combined_op15.onnx
 !RoboViz/Assets/yolo11n_seg_contour.onnx
 
 # Written by RoboViz on each PC (Models/ConfigPaths.cs): the selected model, and the backups / old bin copies made when
