@@ -37,6 +37,9 @@ public class MaskRCNNDetector : IDisposable
     private delegate int CudaRuntimeGetVersionFn(out int version);
     private delegate ulong CudnnGetVersionFn();
 
+    /// <summary>The ONNX file actually loaded (may be the opset-15 variant of the requested model).</summary>
+    public string ModelFile { get; private set; } = string.Empty;
+
     public MaskRCNNDetector(string modelPath, bool useGpu = true, IProgress<string>? progress = null)
     {
         _inputBuffer = new ThreadLocal<float[]>(() => new float[BufferLength]);
@@ -44,6 +47,9 @@ public class MaskRCNNDetector : IDisposable
 
         // Fresh diagnostic log each startup
         try { File.WriteAllText(DiagLogPath, $"=== MaskRCNNDetector GPU Init  {DateTime.Now:O} ===\n"); } catch { }
+
+        modelPath = ResolveModelPath(modelPath, useGpu);
+        ModelFile = Path.GetFileName(modelPath);
 
         if (useGpu)
         {
@@ -106,6 +112,10 @@ public class MaskRCNNDetector : IDisposable
             IntraOpNumThreads = 2,
             EnableMemoryPattern = true,
         };
+        // Idle ORT worker threads sleep instead of busy-spinning. Three cameras' inferences plus the YOLO
+        // session run at once; spinning threads steal the CPU time that launches GPU work (~10 ms/part measured).
+        options.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+        options.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
 
         try
         {
@@ -113,10 +123,17 @@ public class MaskRCNNDetector : IDisposable
             cudaOpts.UpdateOptions(new Dictionary<string, string>
             {
                 ["device_id"]                   = "0",
-                ["cudnn_conv_algo_search"]       = "DEFAULT",
+                // HEURISTIC: cuDNN picks each convolution's algorithm from its heuristics. "DEFAULT" always uses
+                // one fixed algorithm, which was ~20% slower for this model (RTX 3060, TF32 off: 93 -> 74 ms per
+                // image, 243 -> 193 ms for CAM2+CAM3+CAM4 together). Unlike EXHAUSTIVE (similar speed) it never
+                // benchmarks at run time, so a new input shape cannot stall a part.
+                ["cudnn_conv_algo_search"]       = "HEURISTIC",
                 ["cudnn_conv_use_max_workspace"] = "1",
                 ["do_copy_in_default_stream"]    = "1",
                 ["arena_extend_strategy"]        = "kSameAsRequested",
+                // Full FP32 convolutions. On Ampere+ GPUs the TF32 default was measured ~17% SLOWER for this
+                // model (cuDNN picks worse kernels) and is less precise; on older GPUs this is a no-op.
+                ["use_tf32"]                     = "0",
             });
             options.AppendExecutionProvider_CUDA(cudaOpts);
             LogDiag("  CUDA EP appended to session options.");
@@ -365,6 +382,9 @@ public class MaskRCNNDetector : IDisposable
     /// pip-installed packages) to PATH so the native ORT CUDA provider can
     /// find them at runtime. Prioritizes newer CUDA versions.
     /// </summary>
+    /// <summary>CUDA major version the Microsoft.ML.OnnxRuntime.Gpu package is built against.</summary>
+    private const int RequiredCudaMajor = 12;
+
     public static void EnsureNvidiaLibsOnPath()
     {
         var path = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -373,6 +393,14 @@ public class MaskRCNNDetector : IDisposable
         void AddIfExists(string dir)
         {
             if (Directory.Exists(dir) && !path.Contains(dir, StringComparison.OrdinalIgnoreCase))
+                newPaths.Add(dir);
+        }
+
+        // Adds to the prepended list even if the directory is already on PATH, so its position
+        // relative to the other entries added here is guaranteed.
+        void AddFirst(string dir)
+        {
+            if (Directory.Exists(dir) && !newPaths.Contains(dir, StringComparer.OrdinalIgnoreCase))
                 newPaths.Add(dir);
         }
 
@@ -402,7 +430,13 @@ public class MaskRCNNDetector : IDisposable
                 LogDiag($"  Found CUDA versions: {string.Join(", ", versions)}");
         }
 
-        // 2. cuDNN system install (e.g. C:\Program Files\NVIDIA\CUDNN\v9.x\bin\*\x64)
+        // 2. cuDNN system install (e.g. C:\Program Files\NVIDIA\CUDNN\v9.x\bin\<cuda-version>\x64)
+        // cuDNN 9 ships one build per CUDA major under bin\<cuda-version>, and every build uses the
+        // same DLL names (cudnn64_9.dll ...). The ONNX Runtime GPU package is built against CUDA 12,
+        // so ONLY a bin\12.x folder may be used: loading the CUDA 13 build (bin\13.x) alongside
+        // cudart64_12 aborts natively (0xC0000409) on the first convolution during warmup.
+        // The chosen folder is prepended even if it is already on the system PATH, because anything
+        // prepended here (e.g. pip-installed cuDNN below) would otherwise take precedence over it.
         string cudnnRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             "NVIDIA", "CUDNN");
@@ -412,26 +446,27 @@ public class MaskRCNNDetector : IDisposable
                          .OrderByDescending(d => d))
             {
                 string binDir = Path.Combine(versionDir, "bin");
-                if (Directory.Exists(binDir))
+                if (!Directory.Exists(binDir)) continue;
+
+                // Legacy layout: DLLs directly in bin\ (single CUDA build)
+                if (File.Exists(Path.Combine(binDir, "cudnn64_9.dll")))
+                    AddFirst(binDir);
+
+                var cuda12Dirs = Directory.GetDirectories(binDir)
+                    .Select(d => (dir: d, ver: Version.TryParse(Path.GetFileName(d), out var v) ? v : null))
+                    .Where(x => x.ver != null && x.ver.Major == RequiredCudaMajor)
+                    .OrderByDescending(x => x.ver)
+                    .Select(x => x.dir);
+
+                foreach (var sub in cuda12Dirs)
                 {
-                    // cuDNN may nest under bin\<cuda-version>\x64
-                    // Prioritize folders matching CUDA 12.6 for compatibility
-                    var subDirs = Directory.GetDirectories(binDir)
-                                 .OrderByDescending(d => {
-                                     var name = Path.GetFileName(d);
-                                     // Prioritize 12.6, then 12.x versions
-                                     if (name.StartsWith("12.6")) return 1000;
-                                     if (name.StartsWith("12.")) return 100;
-                                     return 0;
-                                 });
-                    
-                    foreach (var sub in subDirs)
-                    {
-                        AddIfExists(Path.Combine(sub, "x64"));
-                        AddIfExists(sub);
-                    }
-                    AddIfExists(binDir);
+                    AddFirst(Path.Combine(sub, "x64"));
+                    AddFirst(sub);
                 }
+
+                foreach (var other in Directory.GetDirectories(binDir)
+                             .Where(d => !Version.TryParse(Path.GetFileName(d), out var v) || v.Major != RequiredCudaMajor))
+                    LogDiag($"  Skipping cuDNN build for other CUDA version: {other}");
             }
         }
 
@@ -462,37 +497,77 @@ public class MaskRCNNDetector : IDisposable
             LogDiag("  No new paths added.");
     }
 
+    // ─── Model selection ───────────────────────────────────────────────
+
+    /// <summary>
+    /// Prefer "&lt;name&gt;_op15.onnx" next to the requested model when running on the GPU.
+    /// torchvision exports RoiAlign at opset 16+, which ONNX Runtime's CUDA provider does not implement, so with
+    /// the original opset-17 file all 8 RoiAlign nodes run on the CPU (plus 51 CPU&lt;-&gt;GPU copies): ~190 ms per
+    /// inference vs ~90 ms for the opset-15 copy, with identical detections (tools/convert_maskrcnn_opset15.py).
+    /// </summary>
+    public static string ResolveModelPath(string modelPath, bool useGpu)
+    {
+        string op15 = Path.Combine(Path.GetDirectoryName(modelPath) ?? "",
+            Path.GetFileNameWithoutExtension(modelPath) + "_op15.onnx");
+        if (useGpu && File.Exists(op15))
+        {
+            LogDiag($"[Model] Using GPU-optimised opset-15 model: {Path.GetFileName(op15)}");
+            return op15;
+        }
+        LogDiag($"[Model] Using {Path.GetFileName(modelPath)}" +
+                (useGpu ? $" ({Path.GetFileName(op15)} not found - RoiAlign will run on the CPU; see tools/convert_maskrcnn_opset15.py)" : ""));
+        return modelPath;
+    }
+
     // ─── Inference ─────────────────────────────────────────────────────
 
     private const int MaxDetections = 5;
 
+    // Input buffers for Detect(Mat): a speculative run may still be finishing (being cancelled) on a
+    // pool thread when the caller moves on, so buffers are pooled rather than thread-local.
+    private readonly System.Collections.Concurrent.ConcurrentBag<float[]> _bufferPool = new();
+
     /// <summary>
-    /// Run inference on a 720×720 Bitmap image. Returns at most 5 detections.
+    /// Run inference on a prepared 512x384 Mat (grey or BGR, from <see cref="ImagePrep.PrepareMaskRcnnInput"/>).
+    /// Pass <paramref name="runOptions"/> to be able to cancel the run (RunOptions.Terminate) from another thread;
+    /// a cancelled run throws <see cref="OnnxRuntimeException"/>.
     /// </summary>
-    public List<Detection> Detect(Bitmap image, float scoreThreshold, out long tensorMs, out long inferenceMs)
+    public List<Detection> Detect(OpenCvSharp.Mat prepared, float scoreThreshold, out long tensorMs, out long inferenceMs,
+        RunOptions? runOptions = null)
     {
         var sw = Stopwatch.StartNew();
-        var buffer = _inputBuffer.Value!;
-        FillInputBuffer(image, buffer);
-        var tensor = new DenseTensor<float>(buffer, [1, 3, image.Height, image.Width]);
-        tensorMs = sw.ElapsedMilliseconds;
-
-        var inputs = new List<NamedOnnxValue>
+        if (!_bufferPool.TryTake(out var buffer))
+            buffer = new float[BufferLength];
+        try
         {
-            NamedOnnxValue.CreateFromTensor(_inputName, tensor)
-        };
+            ImagePrep.FillPlanarRgb(prepared, buffer);
+            var tensor = new DenseTensor<float>(buffer, [1, 3, prepared.Height, prepared.Width]);
+            tensorMs = sw.ElapsedMilliseconds;
+            return RunAndDecode(tensor, prepared.Height, prepared.Width, scoreThreshold, out inferenceMs, runOptions);
+        }
+        finally
+        {
+            _bufferPool.Add(buffer);
+        }
+    }
 
-        sw.Restart();
-        using var results = _session.Run(inputs);
+    private List<Detection> RunAndDecode(DenseTensor<float> tensor, int imageH, int imageW, float scoreThreshold,
+        out long inferenceMs, RunOptions? runOptions)
+    {
+        var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(_inputName, tensor) };
+
+        var sw = Stopwatch.StartNew();
+        using var results = runOptions == null
+            ? _session.Run(inputs)
+            : _session.Run(inputs, _session.OutputNames, runOptions);
         inferenceMs = sw.ElapsedMilliseconds;
 
         var scores = results.ElementAt(2).AsTensor<float>();
         int numDetections = (int)scores.Length;
 
-        // Early exit if no detections above threshold
         var detections = new List<Detection>(MaxDetections);
         bool anyAbove = false;
-        for (int i = 0; i < numDetections && detections.Count < MaxDetections; i++)
+        for (int i = 0; i < numDetections; i++)
         {
             if (scores[i] >= scoreThreshold) { anyAbove = true; break; }
         }
@@ -502,9 +577,10 @@ public class MaskRCNNDetector : IDisposable
         var labels = results.ElementAt(1).AsTensor<long>();
         var masks = results.ElementAt(3).AsTensor<float>();
 
-        int maskH = masks.Dimensions.Length >= 3 ? masks.Dimensions[2] : image.Height;
-        int maskW = masks.Dimensions.Length >= 4 ? masks.Dimensions[3] : image.Width;
+        int maskH = masks.Dimensions.Length >= 3 ? masks.Dimensions[2] : imageH;
+        int maskW = masks.Dimensions.Length >= 4 ? masks.Dimensions[3] : imageW;
         int maskPlane = maskH * maskW;
+        var maskSpan = masks is DenseTensor<float> dense ? dense.Buffer.Span : masks.ToArray().AsSpan();
 
         for (int i = 0; i < numDetections && detections.Count < MaxDetections; i++)
         {
@@ -523,18 +599,27 @@ public class MaskRCNNDetector : IDisposable
                 Mask = new float[maskH, maskW]
             };
 
-            // Copy mask using span for contiguous access
-            for (int y = 0; y < maskH; y++)
-            {
-                int srcOffset = y * maskW;
-                for (int x = 0; x < maskW; x++)
-                    det.Mask[y, x] = masks[i, 0, y, x];
-            }
+            // masks is [N, 1, H, W]: plane i starts at i * H * W
+            maskSpan.Slice(i * maskPlane, maskPlane)
+                .CopyTo(MemoryMarshal.CreateSpan(ref det.Mask[0, 0], maskPlane));
 
             detections.Add(det);
         }
 
         return detections;
+    }
+
+    /// <summary>
+    /// Run inference on a Bitmap that is already at model resolution (512x384). Returns at most 5 detections.
+    /// </summary>
+    public List<Detection> Detect(Bitmap image, float scoreThreshold, out long tensorMs, out long inferenceMs)
+    {
+        var sw = Stopwatch.StartNew();
+        var buffer = _inputBuffer.Value!;
+        FillInputBuffer(image, buffer);
+        var tensor = new DenseTensor<float>(buffer, [1, 3, image.Height, image.Width]);
+        tensorMs = sw.ElapsedMilliseconds;
+        return RunAndDecode(tensor, image.Height, image.Width, scoreThreshold, out inferenceMs, null);
     }
 
     /// <summary>

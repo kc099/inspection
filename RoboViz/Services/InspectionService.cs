@@ -8,198 +8,437 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Microsoft.ML.OnnxRuntime;
+using Mat = OpenCvSharp.Mat;
 
 namespace RoboViz;
 
 /// <summary>
-/// Full inspection pipeline supporting two detector types:
-///   - Mask R-CNN for CAM 1, 3 (defect segmentation)
-///   - PatchCore for CAM 2, 4 (anomaly detection)
+/// Full inspection pipeline using Mask R-CNN for all cameras.
 ///
 /// Pipeline per frame:
-///   Mask R-CNN (CAM 1, 3):
-///     1. Geometric measurement on raw image
-///     2. Evaluate rework/reject thresholds
-///     3. If geometric PASS: bin+crop to 720x720 then detect
-///   PatchCore (CAM 2, 4 � side view, no hole visible):
-///     1. 4x4 bin to 512x384, YOLO seg crop, resize 384x384
-///     2. PatchCore anomaly detection (no geometric measurement)
+///   CAM 1 (slot 0): Geometric measurement (Measure) ? threshold eval ? MaskRCNN
+///   CAM 2 (slot 1): Geometric measurement (MeasureCam2) ? threshold eval ? MaskRCNN
+///   CAM 3/4 (slot 2/3, SkipGeoMeasurement=true): Resize to 512×384 ? MaskRCNN directly
+///   (geometry and Mask R-CNN of CAM 1/2 run concurrently; see Inspect)
 ///   Final verdict: REWORK / REJECT / PASS
 /// </summary>
 public class InspectionService : IDisposable
 {
     private readonly MaskRCNNDetector _maskrcnn;
     private readonly float _scoreThreshold;
-    private Dictionary<string, MetricThreshold> _thresholdsCam3001;
-    private Dictionary<string, MetricThreshold> _thresholdsCam3002;
-    private string _currentModel;
+
+    /// <summary>
+    /// Geometry limits and typical ring sizes of the selected part model AND of the other one ([0] = coil 3001 /
+    /// CAM1, [1] = coil 3002 / CAM2). Replaced as one object on a model switch, so an inspection that runs during
+    /// the switch never mixes the two models.
+    /// </summary>
+    private sealed record ModelLimits(
+        string Selected, string Other,
+        Dictionary<string, MetricThreshold>[] SelectedLimits,
+        Dictionary<string, MetricThreshold>[] OtherLimits,
+        RingReference?[] SelectedRings,
+        RingReference?[] OtherRings);
+
+    private volatile ModelLimits _limits;
+    private long _lastMismatchLogTicks;
 
     public string ActiveProvider => _maskrcnn.ActiveProvider;
+    /// <summary>Mask R-CNN ONNX file in use (the opset-15 variant when available).</summary>
+    public string ModelFile => _maskrcnn.ModelFile;
     public string? GpuError => _maskrcnn.GpuError;
-    public string CurrentModel => _currentModel;
-    public Dictionary<string, MetricThreshold> CurrentThresholds => _thresholdsCam3001;
-    public Dictionary<string, MetricThreshold> ThresholdsCam3001 => _thresholdsCam3001;
-    public Dictionary<string, MetricThreshold> ThresholdsCam3002 => _thresholdsCam3002;
+    public string CurrentModel => _limits.Selected;
+    public Dictionary<string, MetricThreshold> CurrentThresholds => _limits.SelectedLimits[0];
+    public Dictionary<string, MetricThreshold> ThresholdsCam3001 => _limits.SelectedLimits[0];
+    public Dictionary<string, MetricThreshold> ThresholdsCam3002 => _limits.SelectedLimits[1];
+
+    private readonly string _cam1GeoMethod;
+
+    private volatile int _minDefectAreaPx;
+    /// <summary>
+    /// A Mask R-CNN detection counts as a defect only when its mask has at least this many pixels (value > 0.5,
+    /// on the 512x384 model input). 0 = off. Read once per image, so it can be changed while the pipeline runs.
+    /// </summary>
+    public int MinDefectAreaPx
+    {
+        get => _minDefectAreaPx;
+        set => _minDefectAreaPx = Math.Max(0, value);
+    }
 
     public InspectionService(string maskrcnnModelPath, float scoreThreshold = 0.5f,
         bool useGpu = true, IProgress<string>? progress = null,
-        string modelName = "Model 2")
+        string modelName = "Model 2", string cam1GeoMethod = "opencv")
     {
         _maskrcnn = new MaskRCNNDetector(maskrcnnModelPath, useGpu, progress);
         _scoreThreshold = scoreThreshold;
-        _currentModel = modelName;
-        (_thresholdsCam3001, _thresholdsCam3002) = LoadThresholdsForModel(modelName);
+        _cam1GeoMethod = cam1GeoMethod;
+        _limits = LoadLimits(modelName);
     }
 
     public void SwitchModel(string modelName, IProgress<string>? progress = null)
     {
-        if (_currentModel == modelName) return;
-        _currentModel = modelName;
-        (_thresholdsCam3001, _thresholdsCam3002) = LoadThresholdsForModel(modelName);
+        if (_limits.Selected == modelName) return;
+        _limits = LoadLimits(modelName);
     }
 
-    public float PatchCoreThreshold => 0f;
-
-    private static (Dictionary<string, MetricThreshold> cam3001, Dictionary<string, MetricThreshold> cam3002)
-        LoadThresholdsForModel(string modelName)
+    /// <summary>Limits (p5 / p95 columns) and typical ring size (mean column) of both part models, from
+    /// Assets/model{1,2}_{3001,3002}_measurements_stats.csv.</summary>
+    private static ModelLimits LoadLimits(string selected)
     {
         string assetsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets");
-        string suffix = modelName == "Model 1" ? "model1" : "model2";
+        string other = selected == "Model 1" ? "Model 2" : "Model 1";
+        string Csv(string model, int coil) =>
+            Path.Combine(assetsDir, $"{(model == "Model 1" ? "model1" : "model2")}_{coil}_measurements_stats.csv");
 
-        string csv3001 = Path.Combine(assetsDir, $"{suffix}_3001_measurements_stats.csv");
-        string csv3002 = Path.Combine(assetsDir, $"{suffix}_3002_measurements_stats.csv");
-
-        var t3001 = ThresholdConfig.LoadThresholdsFromCsv(csv3001);
-        var t3002 = ThresholdConfig.LoadThresholdsFromCsv(csv3002);
-        return (t3001, t3002);
+        return new ModelLimits(selected, other,
+            [ThresholdConfig.LoadThresholdsFromCsv(Csv(selected, 3001)), ThresholdConfig.LoadThresholdsFromCsv(Csv(selected, 3002))],
+            [ThresholdConfig.LoadThresholdsFromCsv(Csv(other, 3001)), ThresholdConfig.LoadThresholdsFromCsv(Csv(other, 3002))],
+            [ThresholdConfig.LoadRingReferenceFromCsv(Csv(selected, 3001)), ThresholdConfig.LoadRingReferenceFromCsv(Csv(selected, 3002))],
+            [ThresholdConfig.LoadRingReferenceFromCsv(Csv(other, 3001)), ThresholdConfig.LoadRingReferenceFromCsv(Csv(other, 3002))]);
     }
 
     /// <summary>
-    /// Shared geometric measurement + threshold evaluation.
-    /// Returns the partially filled result and the geo verdict.
-    /// If the result is terminal (ERROR / REWORK / REJECT), geoVerdict != "PASS".
+    /// Shared geometric measurement + threshold evaluation on the raw frame.
+    /// Returns the partially filled result and the geo verdict. If the result is terminal
+    /// (REWORK / REJECT), geoVerdict != "PASS" and <see cref="InspectionResult.VerdictFromGeo"/> is set.
+    /// A ring cut by the frame edge is not measured: geoVerdict "PASS" with
+    /// <see cref="InspectionResult.GeoSkippedReason"/> set, so Mask R-CNN decides.
+    /// No overlay is drawn here - see <see cref="BuildOverlay"/>.
+    /// A ring whose size is the OTHER part model (wrong model button) is judged with that model's limits and
+    /// flagged in <see cref="InspectionResult.ModelMismatch"/>; with the selected model's limits every such part
+    /// failed (Model 1 parts with Model 2 selected: REWORK "Inner Radius" on every CAM1 / CAM2 image).
     /// </summary>
     private InspectionResult RunGeoEvaluation(
-        Bitmap rawImage, string detectorType, Stopwatch totalSw,
-        Dictionary<string, MetricThreshold> thresholds,
-        out string geoVerdict, int slot = 0)
+        Bitmap rawImage, Stopwatch totalSw,
+        ModelLimits limits, int triggerGroup,
+        out string geoVerdict, int slot)
     {
         var geoSw = Stopwatch.StartNew();
-        var geoResult = slot == 1
-            ? OringMeasurement.MeasureCam2(rawImage)
-            : OringMeasurement.Measure(rawImage);
+        bool useYolo = UsesYoloGeometry(slot);
+        GeometricResult? geoResult;
+        if (useYolo)
+        {
+            geoResult = OringMeasurement.MeasureCam2(rawImage);
+        }
+        else
+        {
+            using var frame = ImagePrep.ToMat(rawImage);
+            geoResult = OringMeasurement.Measure(frame);
+        }
+        Debug.WriteLine($"[Geo] slot={slot}, method={(useYolo ? "YOLO" : "OpenCV")}");
         long geoMs = geoSw.ElapsedMilliseconds;
 
         if (geoResult == null)
         {
-            geoVerdict = "ERROR";
+            // Contour detection failed — component is cut, missing, or out of frame.
+            // Fail-safe: REJECT so nothing slips through as PASS.
+            geoVerdict = "REJECT";
             return new InspectionResult
             {
-                DetectorType = detectorType,
-                Verdict = "ERROR",
+                Verdict = "REJECT",
+                VerdictFromGeo = true,
                 TotalMs = totalSw.ElapsedMilliseconds,
                 GeoMs = geoMs,
-                ErrorMessage = "Could not detect o-ring contours",
-                OverlayImage = rawImage,
+                ErrorMessage = "Contour detection failed - component cut, missing, or out of frame",
+                FailReasons = ["Contour detection failed"],
+            };
+        }
+
+        // Outer contour touches the image boundary = the ring is cut by the frame edge. Its partial contour gives
+        // meaningless radii / circularity, so geometry gives NO verdict and Mask R-CNN alone decides (PASS / REJECT).
+        // Consequence: dimensional faults (rework metrics, thin wall, off-centre hole) are not checked on such a part.
+        // (Until 2026-11-30 this was a REJECT.)
+        // YOLO contours are traced on a coarse mask grid (cell index x cell size): a mask that reaches row / column 0
+        // lies exactly on the top / left edge, but one that reaches the last row / column ends one cell short of the
+        // bottom / right edge. So only the bottom / right margin grows by one cell (with 8 px only, rings cut by the
+        // bottom edge counted as measurable; growing all four sides flagged uncut rings ~2 cells from the top edge).
+        int farMargin = useYolo ? 8 + YoloContourDetector.CellSize(rawImage.Width, rawImage.Height) : 8;
+        if (geoResult.OuterContour != null &&
+            OringMeasurement.IsContourClipped(geoResult.OuterContour, rawImage.Width, rawImage.Height, 8, farMargin))
+        {
+            Debug.WriteLine($"[Geo] slot={slot}: ring cut at frame edge - geometry skipped, Mask R-CNN decides");
+            geoVerdict = "PASS";
+            return new InspectionResult
+            {
+                GeoMs = geoMs,
+                GeoSkippedReason = "ring at frame edge - geometry not checked",
             };
         }
 
         double scale = ThresholdConfig.ComputeResolutionScale(rawImage.Width, rawImage.Height);
         var rawMetrics = geoResult.ToDictionary();
         var normedMetrics = ThresholdConfig.NormalizeMeasurements(rawMetrics, scale);
+
+        int g = triggerGroup == 2 ? 1 : 0;
+        var thresholds = limits.SelectedLimits[g];
+        string judgedWith = limits.Selected;
+        string? mismatch = null;
+        if (limits.SelectedRings[g] is RingReference selRing && limits.OtherRings[g] is RingReference othRing &&
+            ThresholdConfig.MatchesOtherModel(normedMetrics, selRing, othRing))
+        {
+            // Every geometry limit (radii, wall, circularity, ...) is model-specific: judge the ring with the limits
+            // of the model it is, and report the mismatch, instead of failing every part on the wrong limits.
+            thresholds = limits.OtherLimits[g];
+            judgedWith = limits.Other;
+            mismatch = $"ring size = {limits.Other}, but {limits.Selected} is selected";
+            Debug.WriteLine($"[Geo] slot={slot}: MODEL MISMATCH - {mismatch} (inner {normedMetrics["inner_radius"]:F1}, " +
+                            $"outer {normedMetrics["outer_radius"]:F1} px); judged with {limits.Other} limits");
+            long now = Environment.TickCount64, last = Interlocked.Read(ref _lastMismatchLogTicks);
+            if (now - last > 60_000 && Interlocked.CompareExchange(ref _lastMismatchLogTicks, now, last) == last)
+                MaskRCNNDetector.LogDiag($"[Geo] MODEL MISMATCH (logged at most once a minute): CAM{slot + 1} {mismatch}; " +
+                                         $"inner {normedMetrics["inner_radius"]:F1}, outer {normedMetrics["outer_radius"]:F1} px");
+        }
         var (metricResults, verdict, failReasons) = ThresholdConfig.Evaluate(normedMetrics, thresholds);
         geoVerdict = verdict;
 
         var result = new InspectionResult
         {
-            DetectorType = detectorType,
             GeoResult = geoResult,
             MetricResults = metricResults,
             GeoMs = geoMs,
+            ModelMismatch = mismatch,
+            JudgedWithModel = judgedWith,
         };
 
         if (geoVerdict is "REWORK" or "REJECT")
         {
             result.Verdict = geoVerdict;
+            result.VerdictFromGeo = true;
             result.FailReasons = failReasons;
-            result.OverlayImage = slot == 1
-                ? OringMeasurement.DrawContourOverlayCam2(rawImage, geoResult)
-                : OringMeasurement.DrawGeometricOverlay(rawImage, geoResult);
             result.TotalMs = totalSw.ElapsedMilliseconds;
         }
 
         return result;
     }
 
+    private bool UsesYoloGeometry(int slot) =>
+        slot == 1 || (slot == 0 && string.Equals(_cam1GeoMethod, "yolo", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
-    /// Run Mask R-CNN inspection on any camera.
+    /// CAM2 (slot 1) frames are shrunk for Mask R-CNN with the training resize (OpenCV INTER_AREA): the sharper GDI+
+    /// resize alone raised false alarms on good Model 1 CAM2 parts from 11 to 20 of 76. CAM1 keeps GDI+ (no CAM1
+    /// verdict differed between the two on 154 good images); CAM3/CAM4 frames are 4x4 binned either way.
+    /// </summary>
+    private static bool UsesTrainingResize(int slot) => slot == 1;
+
+    /// <summary>
+    /// Run Mask R-CNN inspection on any camera and draw the result overlay.
     /// triggerGroup selects the per-camera threshold set (1 = coil 3001, 2 = coil 3002).
     /// skipGeo = true for side-view cameras that lack a visible hole for geometric measurement.
     /// slot identifies the display slot (0 = cam1, 1 = cam2) to select the geo method.
     /// </summary>
     public InspectionResult InspectMaskRCNN(Bitmap rawImage, int triggerGroup = 1, bool skipGeo = false, int slot = 0)
     {
+        var result = Inspect(rawImage, triggerGroup, skipGeo, slot);
+        BuildOverlay(result, rawImage, slot);
+        result.TotalMs += result.OverlayMs;
+        return result;
+    }
+
+    /// <summary>
+    /// Compute the verdict only (no overlay - call <see cref="BuildOverlay"/> afterwards, off the
+    /// time-critical path). Same decision logic as before:
+    ///   geo cameras: geometry REWORK/REJECT is final; on geometry PASS the Mask R-CNN result decides
+    ///   (also when the ring is cut by the frame edge and so cannot be measured).
+    ///   skipGeo cameras: Mask R-CNN decides.
+    /// For geo cameras the geometry (CPU, YOLO) and Mask R-CNN (GPU) run concurrently: Mask R-CNN does not
+    /// use the geometry output, geometry only decides whether its result counts. When geometry fails, the
+    /// speculative GPU run is cancelled so it stops competing with the other cameras.
+    /// </summary>
+    public InspectionResult Inspect(Bitmap rawImage, int triggerGroup = 1, bool skipGeo = false, int slot = 0)
+    {
         var totalSw = Stopwatch.StartNew();
-        InspectionResult result;
 
-        if (!skipGeo)
+        if (skipGeo)
         {
-            var thresholds = triggerGroup == 2 ? _thresholdsCam3002 : _thresholdsCam3001;
-            result = RunGeoEvaluation(rawImage, "MaskRCNN", totalSw, thresholds, out string geoVerdict, slot);
-            if (geoVerdict != "PASS")
-                return result;
-        }
-        else
-        {
-            result = new InspectionResult { DetectorType = "MaskRCNN" };
+            var prepSw = Stopwatch.StartNew();
+            using var prepared = ImagePrep.PrepareMaskRcnnInput(rawImage, UsesTrainingResize(slot));
+            var r = RunMaskRcnn(prepared, prepSw.ElapsedMilliseconds, null);
+            r.TotalMs = totalSw.ElapsedMilliseconds;
+            return r;
         }
 
-        var prepSw = Stopwatch.StartNew();
-        using var binned = ResizeTo512x384(rawImage);
-        long prepMs = prepSw.ElapsedMilliseconds;
+        // GDI+ does not allow one Bitmap to be used from two threads, so the GPU task gets its own copy (~1 ms).
+        var maskSource = ImagePrep.DeepCopy(rawImage);
+        var speculative = new SpeculativeRun();
+        var maskTask = Task.Run(() =>
+        {
+            try
+            {
+                var prepSw = Stopwatch.StartNew();
+                using var prepared = ImagePrep.PrepareMaskRcnnInput(maskSource, UsesTrainingResize(slot));
+                return (InspectionResult?)RunMaskRcnn(prepared, prepSw.ElapsedMilliseconds, speculative.Options);
+            }
+            catch (OnnxRuntimeException) when (speculative.WasCancelled)
+            {
+                // Expected: geometry already decided the verdict, so this speculative run was terminated on purpose.
+                return null;
+            }
+            finally
+            {
+                maskSource.Dispose();
+                speculative.Finish();
+            }
+        });
 
-        var detections = _maskrcnn.Detect(binned, _scoreThreshold,
-            out long tensorMs, out long inferenceMs);
+        InspectionResult geo;
+        string geoVerdict;
+        try
+        {
+            geo = RunGeoEvaluation(rawImage, totalSw, _limits, triggerGroup, out geoVerdict, slot);
+        }
+        catch
+        {
+            speculative.Cancel();
+            ObserveInBackground(maskTask);
+            throw;
+        }
+
+        if (geoVerdict != "PASS")
+        {
+            speculative.Cancel();
+            ObserveInBackground(maskTask);
+            geo.TotalMs = totalSw.ElapsedMilliseconds;
+            return geo;
+        }
+
+        // Cancel() is never called on this path, so the task always yields a result.
+        var mr = maskTask.GetAwaiter().GetResult()
+                 ?? throw new InvalidOperationException("Mask R-CNN run was cancelled unexpectedly");
+        geo.Detections = mr.Detections;
+        geo.HasDefect = mr.HasDefect;
+        geo.TopScore = mr.TopScore;
+        geo.MaskPixelCounts = mr.MaskPixelCounts;
+        geo.IgnoredDetections = mr.IgnoredDetections;
+        geo.IgnoredPixelCounts = mr.IgnoredPixelCounts;
+        geo.MinDefectAreaPx = mr.MinDefectAreaPx;
+        geo.PrepMs = mr.PrepMs;
+        geo.TensorMs = mr.TensorMs;
+        geo.InferenceMs = mr.InferenceMs;
+        geo.Verdict = mr.Verdict;
+        geo.FailReasons = mr.FailReasons;
+        geo.TotalMs = totalSw.ElapsedMilliseconds;
+        return geo;
+    }
+
+    private InspectionResult RunMaskRcnn(Mat prepared, long prepMs, RunOptions? runOptions)
+    {
+        var result = new InspectionResult { PrepMs = prepMs };
+        var detections = _maskrcnn.Detect(prepared, _scoreThreshold,
+            out long tensorMs, out long inferenceMs, runOptions);
 
         result.TensorMs = tensorMs;
         result.InferenceMs = inferenceMs;
-        result.PrepMs = prepMs;
-        result.Detections = detections;
-        result.HasDefect = detections.Count > 0;
-        result.TopScore = result.HasDefect ? detections.Max(d => d.Score) : 0f;
 
-        var counts = new int[detections.Count];
-        for (int di = 0; di < detections.Count; di++)
+        // Mask area of every detection; ones below MinDefectAreaPx are kept aside (overlay only), not counted.
+        int minArea = MinDefectAreaPx;
+        result.MinDefectAreaPx = minArea;
+        foreach (var det in detections)
         {
-            var mask = detections[di].Mask;
+            var mask = det.Mask;
             int h = mask.GetLength(0), w = mask.GetLength(1), c = 0;
             for (int py = 0; py < h; py++)
                 for (int px = 0; px < w; px++)
                     if (mask[py, px] > 0.5f) c++;
-            counts[di] = c;
+            if (c >= minArea)
+            {
+                result.Detections.Add(det);
+                result.MaskPixelCounts.Add(c);
+            }
+            else
+            {
+                result.IgnoredDetections.Add(det);
+                result.IgnoredPixelCounts.Add(c);
+            }
         }
-        result.MaskPixelCounts = [..counts];
+        result.HasDefect = result.Detections.Count > 0;
+        result.TopScore = result.HasDefect ? result.Detections.Max(d => d.Score) : 0f;
 
         if (result.HasDefect)
         {
             result.Verdict = "REJECT";
-            result.FailReasons = [$"Defect detected ({detections.Count}, top: {result.TopScore:P0})"];
-
-            var overlaySw = Stopwatch.StartNew();
-            result.OverlayImage = DrawDefectOverlay(binned, detections);
-            result.OverlayMs = overlaySw.ElapsedMilliseconds;
+            result.FailReasons = [$"Defect detected ({result.Detections.Count}, top: {result.TopScore:P0}, " +
+                                  $"largest {result.MaskPixelCounts.Max()} px)"];
         }
         else
         {
             result.Verdict = "PASS";
-            result.OverlayImage = rawImage;
         }
-
-        result.TotalMs = totalSw.ElapsedMilliseconds;
         return result;
     }
 
-    private static Bitmap DrawDefectOverlay(Bitmap image, List<Detection> detections)
+    /// <summary>
+    /// Draw the result image for the UI (same images as before): geometry overlay for a geometry verdict,
+    /// defect mask overlay on the 512x384 model input for a Mask R-CNN defect (red; patches ignored as smaller
+    /// than MinDefectAreaPx in dim yellow), otherwise the raw frame.
+    /// </summary>
+    public void BuildOverlay(InspectionResult result, Bitmap rawImage, int slot)
+    {
+        var sw = Stopwatch.StartNew();
+        if (result.VerdictFromGeo)
+        {
+            result.OverlayImage = result.GeoResult == null
+                ? rawImage
+                : UsesYoloGeometry(slot)
+                    ? OringMeasurement.DrawContourOverlayCam2(rawImage, result.GeoResult)
+                    : OringMeasurement.DrawGeometricOverlay(rawImage, result.GeoResult);
+        }
+        else if (result.HasDefect || result.IgnoredDetections.Count > 0)
+        {
+            using var prepared = ImagePrep.PrepareMaskRcnnInput(rawImage, UsesTrainingResize(slot));
+            using var binned = OringMeasurement.MatToBitmap(prepared);
+            result.OverlayImage = DrawDefectOverlay(binned, result.Detections, result.MaskPixelCounts,
+                result.IgnoredDetections, result.IgnoredPixelCounts);
+        }
+        else
+        {
+            result.OverlayImage = rawImage;
+        }
+        result.OverlayMs = sw.ElapsedMilliseconds;
+    }
+
+    private static void ObserveInBackground(Task task) =>
+        task.ContinueWith(t => _ = t.Exception,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+
+    /// <summary>
+    /// Owns the RunOptions of a speculative Mask R-CNN run so it can be cancelled from the geometry thread
+    /// without racing the disposal that happens when the run ends.
+    /// </summary>
+    private sealed class SpeculativeRun
+    {
+        private readonly object _lock = new();
+        private bool _finished;
+        private volatile bool _cancelled;
+        public RunOptions Options { get; } = new();
+
+        /// <summary>True once Cancel() actually terminated a run that was still in flight.</summary>
+        public bool WasCancelled => _cancelled;
+
+        public void Cancel()
+        {
+            lock (_lock)
+            {
+                if (_finished) return;
+                _cancelled = true; // set before Terminate so the task's exception filter sees it
+                Options.Terminate = true;
+            }
+        }
+
+        public void Finish()
+        {
+            lock (_lock)
+            {
+                _finished = true;
+                Options.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Counted defects tinted red, labelled "score area px"; ignored (too small) patches tinted dim
+    /// yellow, labelled "score area px small".</summary>
+    private static Bitmap DrawDefectOverlay(Bitmap image, List<Detection> detections, List<int> areas,
+        List<Detection> ignored, List<int> ignoredAreas)
     {
         var overlay = new Bitmap(image);
         int w = overlay.Width;
@@ -214,7 +453,8 @@ public class InspectionService : IDisposable
             byte[] pixels = new byte[stride * h];
             Marshal.Copy(bmpData.Scan0, pixels, 0, pixels.Length);
 
-            foreach (var det in detections)
+            // BGR tint: red for counted defects, dim yellow for ignored small patches
+            void Tint(Detection det, double b, double gr, double r, double a)
             {
                 int maskH = Math.Min(det.Mask.GetLength(0), h);
                 int maskW = Math.Min(det.Mask.GetLength(1), w);
@@ -227,13 +467,15 @@ public class InspectionService : IDisposable
                         if (det.Mask[y, x] > 0.5f)
                         {
                             int idx = rowOffset + x * 3;
-                            pixels[idx] = (byte)(pixels[idx] * 0.6);
-                            pixels[idx + 1] = (byte)(pixels[idx + 1] * 0.6);
-                            pixels[idx + 2] = (byte)Math.Min(pixels[idx + 2] * 0.6 + 255 * 0.4, 255);
+                            pixels[idx] = (byte)Math.Min(pixels[idx] * (1 - a) + b * a, 255);
+                            pixels[idx + 1] = (byte)Math.Min(pixels[idx + 1] * (1 - a) + gr * a, 255);
+                            pixels[idx + 2] = (byte)Math.Min(pixels[idx + 2] * (1 - a) + r * a, 255);
                         }
                     }
                 }
             }
+            foreach (var det in ignored) Tint(det, 0, 200, 255, 0.25);
+            foreach (var det in detections) Tint(det, 0, 0, 255, 0.4);
 
             Marshal.Copy(pixels, 0, bmpData.Scan0, pixels.Length);
         }
@@ -245,9 +487,17 @@ public class InspectionService : IDisposable
         using (var g = Graphics.FromImage(overlay))
         {
             using var font = new Font("Segoe UI", 14, System.Drawing.FontStyle.Bold);
-            foreach (var det in detections)
+            using var small = new Font("Segoe UI", 10, System.Drawing.FontStyle.Regular);
+            for (int i = 0; i < ignored.Count; i++)
             {
-                string label = $"{det.Score:P0}";
+                var det = ignored[i];
+                string label = $"{det.Score:P0} {ignoredAreas[i]}px small";
+                g.DrawString(label, small, System.Drawing.Brushes.Khaki, (det.X1 + det.X2) / 2 - 30, (det.Y1 + det.Y2) / 2 - 8);
+            }
+            for (int i = 0; i < detections.Count; i++)
+            {
+                var det = detections[i];
+                string label = $"{det.Score:P0} {areas[i]}px";
                 float cx = (det.X1 + det.X2) / 2;
                 float cy = (det.Y1 + det.Y2) / 2;
                 g.DrawString(label, font, System.Drawing.Brushes.White, cx - 20, cy - 10);
@@ -276,90 +526,6 @@ public class InspectionService : IDisposable
         bmp.UnlockBits(bmpData);
         source.Freeze();
         return source;
-    }
-
-    /// <summary>
-    /// Resize any input image to exactly 512x384 for the combined MaskRCNN model.
-    /// Uses 4x4 binning when input is 2048x1536; high-quality resize otherwise.
-    /// </summary>
-    private static Bitmap ResizeTo512x384(Bitmap original)
-    {
-        const int targetW = 512;
-        const int targetH = 384;
-
-        if (original.Width == 2048 && original.Height == 1536)
-            return BinTo512x384(original);
-
-        var result = new Bitmap(targetW, targetH, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-        using (var g = Graphics.FromImage(result))
-        {
-            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-            g.DrawImage(original, 0, 0, targetW, targetH);
-        }
-        return result;
-    }
-
-    /// <summary>
-    /// 4x4 binning: reduce 2048x1536 to 512x384 by averaging each 4x4 pixel block.
-    /// </summary>
-    private static Bitmap BinTo512x384(Bitmap original)
-    {
-        const int bin = 4;
-        int outW = original.Width / bin;
-        int outH = original.Height / bin;
-
-        var srcRect = new Rectangle(0, 0, original.Width, original.Height);
-        var srcData = original.LockBits(srcRect, ImageLockMode.ReadOnly,
-            System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-
-        var result = new Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-        var dstRect = new Rectangle(0, 0, outW, outH);
-        var dstData = result.LockBits(dstRect, ImageLockMode.WriteOnly,
-            System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-
-        try
-        {
-            int srcStride = srcData.Stride;
-            int dstStride = dstData.Stride;
-            byte[] srcPixels = new byte[srcStride * original.Height];
-            byte[] dstPixels = new byte[dstStride * outH];
-            Marshal.Copy(srcData.Scan0, srcPixels, 0, srcPixels.Length);
-
-            int binArea = bin * bin;
-            for (int oy = 0; oy < outH; oy++)
-            {
-                int dstRow = oy * dstStride;
-                for (int ox = 0; ox < outW; ox++)
-                {
-                    int sumB = 0, sumG = 0, sumR = 0;
-                    for (int dy = 0; dy < bin; dy++)
-                    {
-                        int srcRow = (oy * bin + dy) * srcStride;
-                        for (int dx = 0; dx < bin; dx++)
-                        {
-                            int srcIdx = srcRow + (ox * bin + dx) * 3;
-                            sumB += srcPixels[srcIdx];
-                            sumG += srcPixels[srcIdx + 1];
-                            sumR += srcPixels[srcIdx + 2];
-                        }
-                    }
-                    int dstIdx = dstRow + ox * 3;
-                    dstPixels[dstIdx] = (byte)(sumB / binArea);
-                    dstPixels[dstIdx + 1] = (byte)(sumG / binArea);
-                    dstPixels[dstIdx + 2] = (byte)(sumR / binArea);
-                }
-            }
-
-            Marshal.Copy(dstPixels, 0, dstData.Scan0, dstPixels.Length);
-        }
-        finally
-        {
-            original.UnlockBits(srcData);
-            result.UnlockBits(dstData);
-        }
-
-        return result;
     }
 
     public void Dispose()

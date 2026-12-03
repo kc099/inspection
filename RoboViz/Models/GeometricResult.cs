@@ -24,13 +24,24 @@ public class GeometricResult
     /// <summary>Raw inner (hole) contour points (cam2 only, null for cam1).</summary>
     public OpenCvSharp.Point[]? InnerContour { get; set; }
 
-    public Dictionary<string, double> ToDictionary() => new()
+    /// <summary>
+    /// Thinnest point of the ring wall (px): shortest distance between the hole outline and the outer outline.
+    /// Material broken off either edge makes it smaller. Null when no contours are available.
+    /// </summary>
+    public double? MinWall { get; set; }
+
+    public Dictionary<string, double> ToDictionary()
     {
-        ["outer_radius"] = OuterRadius,
-        ["inner_radius"] = InnerRadius,
-        ["center_dist"] = CenterDist,
-        ["eccentricity_pct"] = EccentricityPct,
-        ["circularity_outer"] = CircularityOuter,
-        ["circularity_inner"] = CircularityInner,
-    };
+        var d = new Dictionary<string, double>
+        {
+            ["outer_radius"] = OuterRadius,
+            ["inner_radius"] = InnerRadius,
+            ["center_dist"] = CenterDist,
+            ["eccentricity_pct"] = EccentricityPct,
+            ["circularity_outer"] = CircularityOuter,
+            ["circularity_inner"] = CircularityInner,
+        };
+        if (MinWall is double w) d["min_wall"] = w;
+        return d;
+    }
 }

@@ -19,9 +19,14 @@ namespace RoboViz
         private InspectionService? _service;
         private ModbusService? _modbus;
         private TriggerService? _triggerService;
+        private OutputCommunicationService? _outputService;
+        private TriggerConfig? _triggerConfig;
         private Bitmap? _currentImage;
         private CameraManager? _cameraManager;
         private bool _isStreaming;
+
+        // Background archiver for every triggered frame; toggled by the "Save Frames" checkbox.
+        private readonly FrameSaver _frameSaver = new();
 
         private System.Windows.Controls.Image[] _imageDisplays = null!;
         private TextBlock[] _verdictLabels = null!;
@@ -32,6 +37,11 @@ namespace RoboViz
 
         // Per-camera configuration (set via CameraSetupDialog, persisted to camera_slots.json)
         private CameraSlotConfig[] _cameraSlots = LoadOrDefaultSlots();
+
+        // True while the MODEL buttons are set to the saved model at start-up (their Checked handlers must not switch).
+        private bool _restoringModelButtons;
+        // True while StatusText shows a model-mismatch warning (cleared by a model switch or a part that matches).
+        private bool _mismatchShown;
 
 
         private static readonly SolidColorBrush PassGreen = new(System.Windows.Media.Color.FromRgb(76, 175, 80));
@@ -81,6 +91,35 @@ namespace RoboViz
             _clockTimer.Tick += (_, _) => DateTimeText.Text = DateTime.Now.ToString("yyyy-MM-dd  HH:mm:ss");
             _clockTimer.Start();
             DateTimeText.Text = DateTime.Now.ToString("yyyy-MM-dd  HH:mm:ss");
+
+            // Initialize auto-start checkbox from registry state
+            ChkAutoStart.IsChecked = App.IsAutoStartEnabled();
+        }
+
+        private OutputCommunicationService EnsureOutputService()
+        {
+            _triggerConfig ??= TriggerConfig.Load();
+
+            if (_outputService != null)
+                return _outputService;
+
+            if (string.Equals(_triggerConfig.CommunicationMode, "modbus", StringComparison.OrdinalIgnoreCase))
+            {
+                _modbus ??= new ModbusService();
+                if (!_modbus.IsConnected)
+                {
+                    _modbus.Connect(_triggerConfig.ComPort, _triggerConfig.BaudRate, _triggerConfig.SlaveId);
+                }
+            }
+
+            _outputService = new OutputCommunicationService(_triggerConfig, _modbus);
+            return _outputService;
+        }
+
+        private TriggerConfig EnsureTriggerConfig()
+        {
+            _triggerConfig ??= TriggerConfig.Load();
+            return _triggerConfig;
         }
 
         private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -98,22 +137,47 @@ namespace RoboViz
                 // Use longer timeout for PCIe Gen2 systems (up to 3 minutes)
                 var loadTask = Task.Run(() =>
                 {
-                    string modelPath = Path.Combine(
-                        AppDomain.CurrentDomain.BaseDirectory, "Assets", "maskrcnn_oring_combined.onnx");
+                    // Load YOLO contour model FIRST — it's small (CPU, <1s) and is required
+                    // by MeasureCam2. Doing it before the long MaskRCNN GPU warmup ensures
+                    // it is ready even if the user clicks Analyze the moment _service becomes non-null.
+                    string yoloPath = Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory, "Assets", "yolo11n_seg_contour.onnx");
+                    if (File.Exists(yoloPath))
+                    {
+                        var yolo = new YoloContourDetector();
+                        yolo.LoadModel(yoloPath, progress);
+                        OringMeasurement.SetCam2YoloDetector(yolo);
+                    }
+                    else
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[Init] YOLO contour model not found: {yoloPath}");
+                    }
 
-                    if (!File.Exists(modelPath))
-                        throw new FileNotFoundException("ONNX model not found at: " + modelPath);
-
-                    _service = new InspectionService(modelPath, scoreThreshold: 0.5f,
-                        useGpu: true, progress: progress, modelName: "Model 2");
-
-                    // Load cam2 background image for ratio-normalization pipeline
+                    // Load cam2 background image (legacy fallback path; cheap)
                     string cam2BgPath = Path.Combine(
                         AppDomain.CurrentDomain.BaseDirectory, "Assets", "background.bmp");
                     if (File.Exists(cam2BgPath))
                         OringMeasurement.LoadCam2Background(cam2BgPath);
                     else
                         System.Diagnostics.Debug.WriteLine($"[Init] Cam2 background not found: {cam2BgPath}");
+
+                    // Now the slow one — MaskRCNN with GPU warmup. _service is assigned
+                    // only after this returns, so the Analyze button stays disabled until
+                    // both YOLO and MaskRCNN are ready.
+                    string modelPath = Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory, "Assets", "maskrcnn_oring_combined.onnx");
+
+                    if (!File.Exists(modelPath))
+                        throw new FileNotFoundException("ONNX model not found at: " + modelPath);
+
+                    var trigCfg = TriggerConfig.Load();
+                    // Start on the part model selected last time (ui_state.json in the settings folder; Model 2 when none saved).
+                    string startModel = UiState.Load().SelectedModel;
+                    MaskRCNNDetector.LogDiag($"[UiState] Starting with {startModel} (saved selection)");
+                    _service = new InspectionService(modelPath, scoreThreshold: 0.5f,
+                        useGpu: true, progress: progress, modelName: startModel,
+                        cam1GeoMethod: trigCfg.Cam1GeoMethod);
+                    _service.MinDefectAreaPx = trigCfg.MinDefectAreaPx;
                 });
 
                 // Wait with extended timeout for PCIe Gen2 + older CPU
@@ -129,6 +193,7 @@ namespace RoboViz
 
                 StatusText.Text = $"Model: ready  [{_service!.ActiveProvider}]  ({_service.CurrentModel})";
                 StatusText.Foreground = ReadyGreen;
+                RestoreModelButtons(_service.CurrentModel);
 
                 VerdictText.Text = "READY";
                 VerdictText.Foreground = ReadyGreen;
@@ -142,11 +207,12 @@ namespace RoboViz
 
                 PopulateMetricsTable();
                 UpdateCameraConfigSummary();
+                TxtMinDefectArea.Text = _service.MinDefectAreaPx.ToString();
 
-                // Initialize cameras (enumerate devices) but don't start streaming yet
+                // Initialize cameras (enumerate devices) but don't arm hardware trigger yet.
                 await InitializeCamerasAsync(progress);
 
-                // Auto-start trigger mode (cameras will start streaming on-demand when trigger fires)
+                // Auto-start trigger mode and arm cameras for hardware-trigger capture.
                 AutoStartTrigger();
             }
             catch (Exception ex)
@@ -183,35 +249,206 @@ namespace RoboViz
         }
 
         /// <summary>
+        /// Apply the persisted slot-to-device mapping to CameraManager before enumeration/arming.
+        /// </summary>
+        private void ApplyCameraSlotSelection()
+        {
+            CameraManager.CameraIndices = _cameraSlots
+                .Select(c => c.DeviceIndex)
+                .ToArray();
+        }
+
+        /// <summary>
         /// Initialize camera manager and enumerate devices WITHOUT starting streaming.
-        /// Cameras will start on-demand when first trigger fires.
+        /// Cameras are only armed when trigger mode starts.
         /// </summary>
         private async Task InitializeCamerasAsync(IProgress<string>? progress)
         {
             try
             {
+                Debug.WriteLine("[CameraInit] Starting camera enumeration...");
                 progress?.Report("Enumerating cameras...");
+                ApplyCameraSlotSelection();
                 _cameraManager = new CameraManager();
+                CameraManager.LogStartup("=== RoboViz start: enumerating cameras ===");
 
-                int found = await Task.Run(() => _cameraManager.Initialize());
+                // After a power-up the cameras can come up later than the PC. Wait (up to CameraWaitSeconds) until every
+                // camera saved in camera_slots.json is found, instead of arming a partial camera list.
+                var waitSw = Stopwatch.StartNew();
+                int found;
+                List<string> missing;
+                while (true)
+                {
+                    Debug.WriteLine("[CameraInit] Calling CameraManager.Initialize()...");
+                    found = await Task.Run(() => _cameraManager.Initialize());
+                    Debug.WriteLine($"[CameraInit] Initialize() returned {found}");
+                    missing = MissingSavedCameras();
+                    if (missing.Count == 0 || waitSw.Elapsed.TotalSeconds >= CameraWaitSeconds) break;
+                    progress?.Report($"Waiting for cameras: {found} found, not yet {string.Join(", ", missing)} " +
+                                     $"({waitSw.Elapsed.TotalSeconds:F0} of {CameraWaitSeconds} s)...");
+                    await Task.Delay(3000);
+                }
+
+                var descriptions = _cameraManager.GetCameraDescriptions();
+                CameraManager.LogStartup($"Found {found} camera(s) after {waitSw.Elapsed.TotalSeconds:F0} s: " +
+                                         (descriptions.Count > 0 ? string.Join(" | ", descriptions) : "none"));
+
+                // Slot -> this session's device index, from the saved serial numbers (missing cameras -> -1, so
+                // TriggerService does not try to arm them).
+                string mapping = ResolveSlotDevices();
+                ApplyCameraSlotSelection();
+                UpdateCameraConfigSummary();
+
+                Debug.WriteLine($"[CameraInit] Found {found} camera(s)");
                 if (found == 0)
                 {
                     progress?.Report("No cameras found");
                     DetailsText.Text = "No cameras detected. Trigger mode will run without cameras (signal only).";
+                    Debug.WriteLine("[CameraInit] No cameras found - no slot armed.");
                     return;
                 }
 
-                var descriptions = _cameraManager.GetCameraDescriptions();
-                DetailsText.Text = $"Found {found} camera(s) (ready for triggers):\n" + string.Join("\n", descriptions);
-                Debug.WriteLine($"[CameraInit] Found {found} camera(s), ready for on-demand capture.");
-                progress?.Report($"Cameras ready: {found} device(s)");
+                DetailsText.Text = $"Found {found} camera(s) (ready for triggers):\n" + string.Join("\n", descriptions) +
+                                   "\n" + mapping;
+                Debug.WriteLine($"[CameraInit] Camera descriptions:\n{string.Join("\n", descriptions)}\n{mapping}");
+                progress?.Report(missing.Count == 0
+                    ? $"Cameras ready: {found} device(s)"
+                    : $"Cameras: {found} found, MISSING {string.Join(", ", missing)}");
             }
             catch (Exception ex)
             {
+                Debug.WriteLine($"[CameraInit] ERROR: {ex.Message}\n{ex}");
                 DetailsText.Text += $"\nCamera enumeration failed: {ex.Message}";
                 MaskRCNNDetector.LogDiag($"[CameraInit] Enumeration failed: {ex.Message}");
-                Debug.WriteLine($"[CameraInit] ERROR: {ex.Message}");
             }
+        }
+
+        /// <summary>How long start-up waits for the cameras saved in camera_slots.json to appear.</summary>
+        private const int CameraWaitSeconds = 45;
+
+        /// <summary>Saved cameras not present in the current enumeration (by serial; by position for slots saved
+        /// before serials were stored).</summary>
+        private List<string> MissingSavedCameras()
+        {
+            var missing = new List<string>();
+            if (_cameraManager == null) return missing;
+            foreach (var cfg in _cameraSlots)
+            {
+                if (!string.IsNullOrWhiteSpace(cfg.DeviceSerial))
+                {
+                    if (_cameraManager.FindDeviceIndex(cfg.DeviceSerial) < 0)
+                        missing.Add($"CAM {cfg.Slot + 1} ({cfg.DeviceSerial})");
+                }
+                else if (cfg.DeviceIndex >= 0 && cfg.DeviceIndex >= _cameraManager.EnumeratedCount)
+                {
+                    missing.Add($"CAM {cfg.Slot + 1} (device {cfg.DeviceIndex})");
+                }
+            }
+            return missing;
+        }
+
+        /// <summary>
+        /// Map every slot to this session's enumeration index from its saved camera serial number. The SDK's camera
+        /// order can differ between runs, so a saved index alone could arm the wrong camera in a slot - with that
+        /// slot's trigger delay and exposure settings - and leave the right camera on its power-up defaults.
+        /// A saved camera that is not found gets -1 (slot not armed). Slots saved before serial numbers were stored
+        /// keep their index while that device exists. Returns a readable summary (also in camera_startup.log).
+        /// </summary>
+        private string ResolveSlotDevices()
+        {
+            if (_cameraManager == null) return "";
+            var lines = new List<string>();
+            bool byPositionOnly = false;
+            foreach (var cfg in _cameraSlots)
+            {
+                string cam = $"CAM {cfg.Slot + 1}";
+                if (!string.IsNullOrWhiteSpace(cfg.DeviceSerial))
+                {
+                    cfg.DeviceIndex = _cameraManager.FindDeviceIndex(cfg.DeviceSerial);
+                    lines.Add(cfg.DeviceIndex >= 0
+                        ? $"{cam}: camera {cfg.DeviceSerial} = device {cfg.DeviceIndex}"
+                        : $"{cam}: camera {cfg.DeviceSerial} NOT FOUND - slot not armed");
+                }
+                else if (cfg.DeviceIndex >= 0)
+                {
+                    if (cfg.DeviceIndex >= _cameraManager.EnumeratedCount)
+                    {
+                        lines.Add($"{cam}: device {cfg.DeviceIndex} not present - slot not armed");
+                        cfg.DeviceIndex = -1;
+                    }
+                    else
+                    {
+                        byPositionOnly = true;
+                        lines.Add($"{cam}: device {cfg.DeviceIndex} (camera {_cameraManager.GetSerialNumber(cfg.DeviceIndex) ?? "?"}) " +
+                                  "- by enumeration position, serial number not saved yet");
+                    }
+                }
+                else
+                {
+                    lines.Add($"{cam}: not assigned");
+                }
+            }
+            foreach (var dup in _cameraSlots.Where(c => c.DeviceIndex >= 0).GroupBy(c => c.DeviceIndex).Where(g => g.Count() > 1))
+                lines.Add($"WARNING: device {dup.Key} is assigned to {string.Join(" and ", dup.Select(c => $"CAM {c.Slot + 1}"))}");
+            if (byPositionOnly)
+                lines.Add("Camera serial numbers are not saved yet: click Start Stream and press Start once, so the " +
+                          "camera assignment is kept across restarts.");
+            CameraManager.LogStartup("Slot mapping: " + string.Join(" | ", lines));
+            return string.Join("\n", lines);
+        }
+
+        /// <summary>Per armed camera: the settings it runs with (read back from the camera) and where they came from.</summary>
+        private string DescribeArmedCameras()
+        {
+            if (_cameraManager == null) return "";
+            var lines = new List<string>();
+            foreach (var cfg in _cameraSlots.Where(c => c.DeviceIndex >= 0))
+            {
+                string source = cfg.CameraSettings != null ? "camera_slots.json" : "camera's own values - NOT in camera_slots.json";
+                lines.Add($"CAM {cfg.Slot + 1}: {CameraManager.DescribeSettings(_cameraManager.GetArmedSettings(cfg.Slot))}  [{source}]");
+            }
+            return string.Join("\n", lines);
+        }
+
+        /// <summary>
+        /// After the operator confirmed the camera setup and the cameras were armed: complete camera_slots.json with
+        /// the values each camera is running with, for every setting the file does not have yet. Values already in
+        /// the file are never changed. From then on every start writes the same exposure / gain to every camera,
+        /// instead of leaving a camera without settings on whatever it powered up with.
+        /// </summary>
+        private void SaveMissingCameraSettings()
+        {
+            if (_cameraManager == null) return;
+            var added = new List<string>();
+            foreach (var cfg in _cameraSlots.Where(c => c.DeviceIndex >= 0))
+            {
+                var cam = _cameraManager.GetArmedSettings(cfg.Slot);
+                if (cam == null) continue;
+                var target = cfg.CameraSettings ?? new CameraSettings();
+                var filled = new List<string>();
+                foreach (var prop in typeof(CameraSettings).GetProperties())
+                {
+                    if (prop.GetValue(target) == null && prop.GetValue(cam) is { } value)
+                    {
+                        prop.SetValue(target, value);
+                        filled.Add(prop.Name);
+                    }
+                }
+                if (filled.Count == 0) continue;
+                cfg.CameraSettings = target;
+                added.Add($"CAM {cfg.Slot + 1}: {string.Join(", ", filled)}");
+            }
+            if (added.Count == 0) return;
+            try { CameraSlotConfig.Save(_cameraSlots); }
+            catch (Exception ex)
+            {
+                DetailsText.Text += $"\nCould not save camera settings to {CameraSlotConfig.DefaultPath}: {ex.Message}";
+                return;
+            }
+            CameraManager.LogStartup("camera_slots.json completed with the cameras' current values: " + string.Join(" | ", added));
+            DetailsText.Text += $"\n\nCamera settings saved to {CameraSlotConfig.DefaultPath} (written to the cameras at every start) - check them:\n" +
+                                string.Join("\n", _cameraSlots.Where(c => c.DeviceIndex >= 0)
+                                    .Select(c => $"CAM {c.Slot + 1}: {CameraManager.DescribeSettings(c.CameraSettings)}"));
         }
 
         /// <summary>
@@ -221,15 +458,16 @@ namespace RoboViz
         {
             try
             {
+                Debug.WriteLine("[MainWindow] AutoStartTrigger() starting...");
                 StartTriggerMode();
             }
             catch (Exception ex)
             {
+                Debug.WriteLine($"[MainWindow] AutoStartTrigger() failed: {ex.Message}");
                 TriggerStatusText.Text = $"Auto-start failed: {ex.Message}";
                 TriggerStatusText.Foreground = ErrorRed;
                 DetailsText.Text += $"\n\nTRIGGER ERROR: {ex.Message}";
                 MaskRCNNDetector.LogDiag($"[AutoStart] Trigger init failed: {ex}");
-                Debug.WriteLine($"[AutoStart] Trigger FAILED: {ex.Message}");
             }
         }
 
@@ -241,6 +479,7 @@ namespace RoboViz
         {
             if (_isStreaming) return true;
 
+            ApplyCameraSlotSelection();
             _cameraManager ??= new CameraManager();
 
             int found = await Task.Run(() => _cameraManager.Initialize());
@@ -250,10 +489,12 @@ namespace RoboViz
                 return false;
             }
 
+            string mapping = ResolveSlotDevices();
+            ApplyCameraSlotSelection();
             var descriptions = _cameraManager.GetCameraDescriptions();
-            DetailsText.Text = $"Found {found} camera(s):\n" + string.Join("\n", descriptions);
+            DetailsText.Text = $"Found {found} camera(s):\n" + string.Join("\n", descriptions) + "\n" + mapping;
 
-            await Task.Run(() => _cameraManager.StartStreaming(progress));
+            await Task.Run(() => _cameraManager.StartHardwareTrigger(_cameraSlots, progress));
 
             _isStreaming = true;
             BtnStream.Content = "Stop Stream";
@@ -274,46 +515,69 @@ namespace RoboViz
         {
             if (_triggerService?.IsRunning == true) return;
 
-            var config = TriggerConfig.Load();
+            Debug.WriteLine("[MainWindow] StartTriggerMode() starting...");
+            var config = EnsureTriggerConfig();
+            Debug.WriteLine($"[MainWindow] Trigger config loaded: mode={config.CommunicationMode}");
+            
+            ApplyCameraSlotSelection();
 
-            // Diagnostic: enumerate available COM ports
-            var availablePorts = ModbusService.GetAvailablePorts();
-            Debug.WriteLine($"[Trigger] Available COM ports: {string.Join(", ", availablePorts)}");
-            Debug.WriteLine($"[Trigger] Attempting to connect to {config.ComPort} @ {config.BaudRate} baud, slave {config.SlaveId}");
-
-            if (availablePorts.Length == 0)
+            // Initialize output service on a background thread to avoid UI blocking
+            Debug.WriteLine("[MainWindow] Initializing output service on background thread...");
+            Task.Run(() =>
             {
-                throw new InvalidOperationException("No COM ports found on this system. Check USB-to-RS485 adapter connection.");
-            }
+                try
+                {
+                    Debug.WriteLine("[MainWindow] Background: EnsureOutputService() starting...");
+                    var outputTransport = EnsureOutputService();
+                    Debug.WriteLine("[MainWindow] Background: EnsureOutputService() complete");
 
-            if (!availablePorts.Contains(config.ComPort))
-            {
-                string available = string.Join(", ", availablePorts);
-                throw new InvalidOperationException(
-                    $"COM port '{config.ComPort}' not found. Available ports: {available}. " +
-                    $"Update trigger_config.json or check device connections.");
-            }
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        Debug.WriteLine("[MainWindow] UI: Creating TriggerService...");
+                        _triggerService = new TriggerService(
+                            outputTransport, _cameraManager, _service, config, _cameraSlots,
+                            result => Dispatcher.BeginInvoke(() => OnTriggerResult(result)),
+                            frameSaver: _frameSaver);
 
-            var triggerModbus = new ModbusService();
-            if (!triggerModbus.Connect(config.ComPort, config.BaudRate, config.SlaveId))
-            {
-                string err = triggerModbus.LastError ?? "unknown error";
-                triggerModbus.Dispose();
-                throw new InvalidOperationException($"Modbus connect failed ({config.ComPort}): {err}");
-            }
+                        // Only arm cameras if at least one slot has a valid device assigned.
+                        bool anyCameraAssigned = _cameraSlots.Any(c => c.DeviceIndex >= 0);
+                        if (_cameraManager != null && !_cameraManager.IsStreaming && anyCameraAssigned)
+                        {
+                            Debug.WriteLine("[MainWindow] UI: Starting cameras in HARDWARE TRIGGER mode...");
+                            _cameraManager.StartHardwareTrigger(_cameraSlots);
+                            _isStreaming = true;
+                            DetailsText.Text += "\n\nCamera settings now (read back from the cameras):\n" + DescribeArmedCameras();
+                        }
+                        else
+                        {
+                            Debug.WriteLine($"[MainWindow] UI: Skipping hardware trigger arm — anyCameraAssigned={anyCameraAssigned}, IsStreaming={_cameraManager?.IsStreaming}");
+                        }
 
-            _triggerService = new TriggerService(
-                triggerModbus, _cameraManager, _service, config, _cameraSlots,
-                result => Dispatcher.BeginInvoke(() => OnTriggerResult(result)),
-                poll   => Dispatcher.BeginInvoke(() => OnPollStatus(poll)));
+                        Debug.WriteLine("[MainWindow] UI: Starting TriggerService...");
+                        _triggerService.Start();
 
-            _triggerService.Start();
-            BtnTriggerStart.IsEnabled = false;
-            BtnTriggerStop.IsEnabled = true;
-            TriggerStatusText.Text = $"Running \u2014 {config.ComPort} @ {config.BaudRate} " +
-                $"(slave {config.SlaveId}) | poll {config.PollIntervalMs}ms | " +
-                $"coils {config.TriggerCoil_Cam13}/{config.TriggerCoil_Cam24}";
-            TriggerStatusText.Foreground = ReadyGreen;
+                        BtnTriggerStart.IsEnabled = false;
+                        // BtnTriggerStop.IsEnabled = true; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
+                        string transportStatus = string.Equals(config.CommunicationMode, "http", StringComparison.OrdinalIgnoreCase)
+                            ? "HTTP outputs"
+                            : ( _modbus?.IsConnected == true ? $"{config.ComPort} @ {config.BaudRate}" : "modbus outputs" );
+                        TriggerStatusText.Text = $"Running [HW TRIGGER] — {transportStatus} | waiting for camera-triggered frames...";
+                        TriggerStatusText.Foreground = ReadyGreen;
+
+                        Debug.WriteLine("[MainWindow] Hardware trigger mode started.");
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[MainWindow] Background thread error: {ex.Message}");
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        TriggerStatusText.Text = $"Failed to initialize outputs: {ex.Message}";
+                        TriggerStatusText.Foreground = ErrorRed;
+                        DetailsText.Text += $"\n\nTRIGGER ERROR: {ex.Message}";
+                    });
+                }
+            });
         }
 
         private void OnPollStatus(TriggerPollStatus poll)
@@ -337,8 +601,22 @@ namespace RoboViz
             }
         }
 
+        /// <summary>Show the model the service started with (the saved choice) on the MODEL buttons without
+        /// running a switch.</summary>
+        private void RestoreModelButtons(string model)
+        {
+            _restoringModelButtons = true;
+            try
+            {
+                BtnModel1.IsChecked = model == "Model 1";
+                BtnModel2.IsChecked = model != "Model 1";
+            }
+            finally { _restoringModelButtons = false; }
+        }
+
         private void Model1_Click(object sender, RoutedEventArgs e)
         {
+            if (_restoringModelButtons) return;
             BtnModel2.IsChecked = false;
             BtnModel1.IsChecked = true;
             SwitchModel("Model 1");
@@ -346,6 +624,7 @@ namespace RoboViz
 
         private void Model2_Click(object sender, RoutedEventArgs e)
         {
+            if (_restoringModelButtons) return;
             BtnModel1.IsChecked = false;
             BtnModel2.IsChecked = true;
             SwitchModel("Model 2");
@@ -382,32 +661,41 @@ namespace RoboViz
 
         private void UpdateCameraLabels()
         {
-            if (_camLabels == null) return;
+        if (_camLabels == null) return;
             for (int i = 0; i < FrameCount; i++)
             {
                 var cfg = _cameraSlots[i];
-                string det = cfg.Detector == "MaskRCNN" ? "MRCNN" : "PCore";
                 string trig = $"T{cfg.TriggerGroup}";
-                _camLabels[i].Text = $"CAM {i + 1} [{det}] [{trig}]";
+                _camLabels[i].Text = $"CAM {i + 1} [MRCNN] [{trig}]";
             }
         }
-
-        private string GetDetectorForCamera(int camIndex) =>
-            _cameraSlots[camIndex].Detector;
 
         private static CameraSlotConfig[] LoadOrDefaultSlots()
         {
             var saved = CameraSlotConfig.Load();
-            if (saved is { Length: 4 })
-                return saved;
+            CameraSlotConfig[] cfgs = saved is { Length: 4 }
+                ? saved
+                :
+                [
+                    new() { Slot = 0, TriggerGroup = 1, Detector = "MaskRCNN", CaptureDelayMs = 50 },
+                    new() { Slot = 1, TriggerGroup = 2, Detector = "MaskRCNN", CaptureDelayMs = 50 },
+                    new() { Slot = 2, TriggerGroup = 2, Detector = "MaskRCNN", SkipGeoMeasurement = true, CaptureDelayMs = 50 },
+                    new() { Slot = 3, TriggerGroup = 2, Detector = "MaskRCNN", SkipGeoMeasurement = true, CaptureDelayMs = 50 },
+                ];
 
-            return
-            [
-                new() { Slot = 0, TriggerGroup = 1, Detector = "MaskRCNN",  CaptureDelayMs = 50 },
-                new() { Slot = 1, TriggerGroup = 1, Detector = "MaskRCNN",  CaptureDelayMs = 50 },
-                new() { Slot = 2, TriggerGroup = 1, Detector = "PatchCore", CaptureDelayMs = 50 },
-                new() { Slot = 3, TriggerGroup = 2, Detector = "PatchCore", CaptureDelayMs = 50 },
-            ];
+            // Normalize slot-position invariants regardless of what an older
+            // camera_slots.json on disk says:
+            //   • slots 0/1 ALWAYS run geometric measurement (cam1 OpenCV / cam2 YOLO)
+            //   • slots 2/3 are side-view cameras with no visible hole — resize-only,
+            //     no geometric measurement under any circumstance.
+            //   • Detector is always MaskRCNN.
+            for (int i = 0; i < cfgs.Length; i++)
+            {
+                cfgs[i].Slot = i;
+                cfgs[i].Detector = "MaskRCNN";
+                cfgs[i].SkipGeoMeasurement = (i >= 2);
+            }
+            return cfgs;
         }
 
         private void UpdateCameraConfigSummary()
@@ -416,16 +704,15 @@ namespace RoboViz
             for (int i = 0; i < 4; i++)
             {
                 var cfg = _cameraSlots[i];
-                string det = cfg.Detector == "MaskRCNN" ? "MRCNN" : "PCore";
-                string dev = cfg.DeviceIndex >= 0 ? $"dev {cfg.DeviceIndex}" : "none";
-                lines.Add($"CAM {i + 1}: {dev} | {det} | T{cfg.TriggerGroup} | {cfg.CaptureDelayMs}ms");
+                string dev = cfg.DeviceIndex >= 0
+                    ? $"dev {cfg.DeviceIndex}" + (cfg.DeviceSerial != null ? $" ({cfg.DeviceSerial})" : "")
+                    : (cfg.DeviceSerial != null ? $"MISSING ({cfg.DeviceSerial})" : "none");
+                string geo = cfg.SkipGeoMeasurement ? "no-geo" : "geo";
+                lines.Add($"CAM {i + 1}: {dev} | MRCNN | {geo} | T{cfg.TriggerGroup} | {cfg.CaptureDelayMs}ms");
             }
             int t1 = _cameraSlots.Count(c => c.DeviceIndex >= 0 && c.TriggerGroup == 1);
             int t2 = _cameraSlots.Count(c => c.DeviceIndex >= 0 && c.TriggerGroup == 2);
             lines.Add($"Trigger 1: {t1} cam(s)  •  Trigger 2: {t2} cam(s)");
-
-            if (_service != null && _service.PatchCoreThreshold > 0)
-                lines.Add($"PatchCore threshold: {_service.PatchCoreThreshold:F2}  ({_service.CurrentModel})");
 
             CameraConfigText.Text = string.Join("\n", lines);
         }
@@ -442,7 +729,15 @@ namespace RoboViz
             var progress = new Progress<string>(status => StatusText.Text = status);
             await Task.Run(() => _service.SwitchModel(model, progress));
 
+            // Remember the choice: RoboViz starts on it next time (before, it always started on Model 2).
+            var uiState = UiState.Load();
+            uiState.SelectedModel = _service.CurrentModel;
+            uiState.Save();
+            MaskRCNNDetector.LogDiag($"[UiState] Model switched to {_service.CurrentModel} (saved)");
+
+            _mismatchShown = false;
             StatusText.Text = $"Model: ready  [{_service.ActiveProvider}]  ({_service.CurrentModel})";
+            StatusText.Foreground = ReadyGreen;
             VerdictText.Text = "READY";
             VerdictText.Foreground = ReadyGreen;
             PopulateMetricsTable();
@@ -450,11 +745,70 @@ namespace RoboViz
             BtnAnalyze.IsEnabled = _currentImage != null;
         }
 
-        private void PopulateMetricsTable(List<MetricEvalResult>? metricResults = null)
+        /// <summary>Text under a camera's tile. Geometry verdicts: why (failed metrics or "contour detection failed").
+        /// Otherwise the Mask R-CNN part: top defect score + its mask area, how many patches were ignored as smaller
+        /// than the min defect area, and a note when the ring was at the frame edge so geometry was not checked.</summary>
+        private static string DefectSummary(InspectionResult r)
+        {
+            // Wrong model button: the tile says so first (the geometry was judged with the matching model's limits).
+            string mismatch = r.ModelMismatch != null
+                ? $"MODEL? ring = {r.JudgedWithModel} ({(r.JudgedWithModel == "Model 1" ? "Model 2" : "Model 1")} selected)"
+                : "";
+            if (r.VerdictFromGeo)
+                return mismatch.Length > 0 ? $"{mismatch}  |  {string.Join(", ", r.FailReasons)}" : string.Join(", ", r.FailReasons);
+            var parts = new List<string>();
+            if (mismatch.Length > 0) parts.Add(mismatch);
+            if (r.GeoSkippedReason != null) parts.Add(r.GeoSkippedReason);
+            if (r.HasDefect)
+            {
+                int top = 0;
+                for (int k = 1; k < r.Detections.Count; k++)
+                    if (r.Detections[k].Score > r.Detections[top].Score) top = k;
+                parts.Add($"defect {r.Detections[top].Score:P0}, {r.MaskPixelCounts[top]} px" +
+                          (r.Detections.Count > 1 ? $" (+{r.Detections.Count - 1})" : ""));
+            }
+            if (r.IgnoredDetections.Count > 0)
+                parts.Add($"{r.IgnoredDetections.Count} ignored < {r.MinDefectAreaPx} px " +
+                          $"(top {r.IgnoredDetections.Max(d => d.Score):P0}, {r.IgnoredPixelCounts.Max()} px)");
+            return string.Join("  |  ", parts);
+        }
+
+        /// <summary>Min defect area box: Enter or leaving the box applies the value to the running service
+        /// (next Analyze / next part). Not saved - put the chosen value in trigger_config.json (MinDefectAreaPx).</summary>
+        private void ApplyMinDefectArea()
+        {
+            if (_service == null) return;
+            if (int.TryParse(TxtMinDefectArea.Text.Trim(), out int v) && v >= 0)
+            {
+                _service.MinDefectAreaPx = v;
+                DetailsText.Text = v > 0
+                    ? $"Defect filter: Mask R-CNN detections with a mask under {v} px (512x384) are ignored."
+                    : "Defect filter off: every Mask R-CNN detection with score >= 0.5 counts.";
+            }
+            TxtMinDefectArea.Text = _service.MinDefectAreaPx.ToString();
+        }
+
+        private void TxtMinDefectArea_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Enter) ApplyMinDefectArea();
+        }
+
+        private void TxtMinDefectArea_LostFocus(object sender, RoutedEventArgs e) => ApplyMinDefectArea();
+
+        private void PopulateMetricsTable(
+            List<MetricEvalResult>? cam1Metrics = null,
+            List<MetricEvalResult>? cam2Metrics = null)
         {
             if (_service == null) return;
             var t1 = _service.ThresholdsCam3001;
             var t2 = _service.ThresholdsCam3002;
+
+            static MetricEvalResult? FindByKey(List<MetricEvalResult>? list, string key)
+            {
+                if (list == null) return null;
+                foreach (var mr in list) if (mr.Key == key) return mr;
+                return null;
+            }
 
             var rows = new List<MetricRowViewModel>();
             foreach (var def in ThresholdConfig.MetricDefs)
@@ -466,14 +820,8 @@ namespace RoboViz
                 t1.TryGetValue(def.Key, out var th1);
                 t2.TryGetValue(def.Key, out var th2);
 
-                MetricEvalResult? evalResult = null;
-                if (metricResults != null)
-                {
-                    foreach (var mr in metricResults)
-                    {
-                        if (mr.Key == def.Key) { evalResult = mr; break; }
-                    }
-                }
+                var er1 = FindByKey(cam1Metrics, def.Key);
+                var er2 = FindByKey(cam2Metrics, def.Key);
 
                 static string FormatDual(double? v1, double? v2, string f)
                 {
@@ -482,26 +830,57 @@ namespace RoboViz
                     return $"{s1}/{s2}";
                 }
 
+                // A camera with a result shows the limits that result was judged with (the other model's limits
+                // when its ring matched the other model), so the colours and the limit columns agree.
                 var row = new MetricRowViewModel
                 {
                     Label = $"{catTag} {def.DisplayName}{unit}",
-                    LoText = FormatDual(th1?.Lo, th2?.Lo, fmt),
-                    HiText = FormatDual(th1?.Hi, th2?.Hi, fmt),
+                    LoText = FormatDual(er1?.Lo ?? th1?.Lo, er2?.Lo ?? th2?.Lo, fmt),
+                    HiText = FormatDual(er1?.Hi ?? th1?.Hi, er2?.Hi ?? th2?.Hi, fmt),
                 };
 
-                if (evalResult != null)
+                // Value 1 (CAM 1) — colored by its own pass/fail
+                if (er1 != null)
                 {
-                    row.ValueText = evalResult.Value.ToString(fmt);
-                    row.StatusText = evalResult.Passed ? "PASS" : "FAIL";
-                    row.ValueColor = evalResult.Passed ? NormalGray : FailRed;
-                    row.StatusColor = evalResult.Passed ? PassGreen : FailRed;
+                    row.ValueText = er1.Value.ToString(fmt);
+                    row.ValueColor = er1.Passed ? NormalGray : FailRed;
                 }
                 else
                 {
                     row.ValueText = "\u2014";
-                    row.StatusText = "\u2014";
                     row.ValueColor = DimGray;
+                }
+
+                // Value 2 (CAM 2) — colored by its own pass/fail
+                if (er2 != null)
+                {
+                    row.Value2Text = er2.Value.ToString(fmt);
+                    row.Value2Color = er2.Passed ? NormalGray : FailRed;
+                }
+                else
+                {
+                    row.Value2Text = "\u2014";
+                    row.Value2Color = DimGray;
+                }
+
+                // Status: combined — FAIL if either camera failed; PASS only when both pass.
+                // If one camera has no result, the other's status alone drives the column.
+                bool? combined = (er1, er2) switch
+                {
+                    (null, null) => null,
+                    (null, var b) => b!.Passed,
+                    (var a, null) => a!.Passed,
+                    (var a, var b) => a!.Passed && b!.Passed,
+                };
+                if (combined is null)
+                {
+                    row.StatusText = "\u2014";
                     row.StatusColor = DimGray;
+                }
+                else
+                {
+                    row.StatusText = combined.Value ? "PASS" : "FAIL";
+                    row.StatusColor = combined.Value ? PassGreen : FailRed;
                 }
 
                 rows.Add(row);
@@ -551,7 +930,7 @@ namespace RoboViz
                     _triggerService.Dispose();
                     _triggerService = null;
                     BtnTriggerStart.IsEnabled = true;
-                    BtnTriggerStop.IsEnabled = false;
+                    // BtnTriggerStop.IsEnabled = false; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
                     TriggerStatusText.Text = "Stopped (stream stopped)";
                     TriggerStatusText.Foreground = DimGray;
                     TriggerPollText.Text = "";
@@ -574,6 +953,10 @@ namespace RoboViz
                 _cameraManager ??= new CameraManager();
                 int found = await Task.Run(() => _cameraManager.Initialize());
 
+                // Pre-select the saved cameras in the dialog by serial number (their enumeration order may have changed).
+                string mapping = ResolveSlotDevices();
+                DetailsText.Text = mapping;
+
                 var descriptions = _cameraManager.GetCameraDescriptions();
                 if (found == 0)
                     descriptions = [];
@@ -583,19 +966,27 @@ namespace RoboViz
                 if (dialog.ShowDialog() != true || dialog.ResultConfigs == null)
                     return;
 
-                // Apply and persist the configuration
+                // Apply and persist the configuration. Each slot's camera is saved by serial number so the assignment
+                // survives restarts even when the SDK enumerates the cameras in another order.
                 _cameraSlots = dialog.ResultConfigs;
+                foreach (var c in _cameraSlots)
+                    c.DeviceSerial = c.DeviceIndex >= 0 ? _cameraManager.GetSerialNumber(c.DeviceIndex) : null;
+                CameraManager.LogStartup("Camera setup confirmed: " + string.Join(" | ",
+                    _cameraSlots.Select(c => $"CAM {c.Slot + 1} = {(c.DeviceIndex >= 0 ? $"device {c.DeviceIndex} serial {c.DeviceSerial ?? "?"}" : "none")}")));
                 try { CameraSlotConfig.Save(_cameraSlots); }
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[Config] Save failed: {ex.Message}"); }
-                CameraManager.CameraIndices = _cameraSlots
-                    .Select(c => c.DeviceIndex)
-                    .ToArray();
+                ApplyCameraSlotSelection();
 
                 UpdateCameraLabels();
                 UpdateCameraConfigSummary();
 
                 var progress = new Progress<string>(s => StatusText.Text = s);
-                await Task.Run(() => _cameraManager.StartStreaming(progress));
+                // Always start in hardware trigger mode — cameras capture only on 24V signal
+                await Task.Run(() => _cameraManager.StartHardwareTrigger(_cameraSlots, progress));
+
+                // Make camera_slots.json hold every camera's exposure / gain (only settings it does not have yet).
+                DetailsText.Text += "\n\nCamera settings now (read back from the cameras):\n" + DescribeArmedCameras();
+                SaveMissingCameraSettings();
 
                 _isStreaming = true;
                 BtnStream.Content = "Stop Stream";
@@ -619,8 +1010,9 @@ namespace RoboViz
         {
             if (_service == null) return;
 
-            // During streaming, use latest camera frames; otherwise use loaded image
-            bool useCamera = _isStreaming && _cameraManager != null;
+            // A loaded image always takes priority (user-initiated test).
+            // Only fall back to live camera frames when no image is loaded.
+            bool useCamera = _currentImage == null && _isStreaming && _cameraManager != null;
             if (!useCamera && _currentImage == null) return;
 
             BtnAnalyze.IsEnabled = false;
@@ -641,31 +1033,72 @@ namespace RoboViz
 
             await Task.Run(() =>
             {
-                Bitmap[] copies;
+                // Same frame handling as the live (TriggerService) pipeline: frames stay in their native
+                // pixel format (8bpp grey for Mono8) and are copied once. `new Bitmap(src)` would convert
+                // every frame to 32bpp ARGB first (~13-23 ms each), which the live path no longer does.
+                var copies = new Bitmap[frameCount];
                 if (useCamera)
                 {
+                    // GetAllLatestFrames already returns deep copies that we own.
                     var frames = _cameraManager!.GetAllLatestFrames();
-                    copies = new Bitmap[frameCount];
+                    for (int i = 0; i < frames.Length; i++)
+                    {
+                        if (i < frameCount) copies[i] = frames[i] ?? new Bitmap(720, 720);
+                        else frames[i]?.Dispose();
+                    }
                     for (int i = 0; i < frameCount; i++)
-                        copies[i] = (i < frames.Length && frames[i] != null)
-                            ? new Bitmap(frames[i]!)
-                            : new Bitmap(720, 720);
+                        copies[i] ??= new Bitmap(720, 720);
                 }
                 else
                 {
-                    copies = new Bitmap[frameCount];
                     for (int i = 0; i < frameCount; i++)
-                        copies[i] = new Bitmap(_currentImage!);
+                        copies[i] = ImagePrep.DeepCopy(_currentImage!);
                 }
 
+                // One dedicated thread per camera, all started together, each running Inspect() (verdict only,
+                // overlay excluded) exactly as TriggerService's per-camera workers do. The timer therefore
+                // measures the same thing as the live "inspect" time: frame in -> verdict known.
+                var threads = new Thread[frameCount];
                 var batchSw = Stopwatch.StartNew();
+                for (int n = 0; n < frameCount; n++)
+                {
+                    int i = n;
+                    threads[i] = new Thread(() =>
+                    {
+                        // Use the camera's configured physical slot so the geometric method
+                        // selection (Measure vs MeasureCam2) matches the trigger path.
+                        try
+                        {
+                            results[i] = _service.Inspect(copies[i], slotConfigs[i].TriggerGroup,
+                                slotConfigs[i].SkipGeoMeasurement, slotConfigs[i].Slot);
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.WriteLine($"[Analyze] CAM {i + 1}: inspection FAILED: {ex}");
+                            results[i] = new InspectionResult
+                            {
+                                Verdict = "ERROR",
+                                ErrorMessage = $"Inspection failed: {ex.Message}",
+                                FailReasons = [$"Inspection failed: {ex.Message}"],
+                            };
+                        }
+                    })
+                    { IsBackground = true, Name = $"AnalyzeWorker_CAM{slotConfigs[i].Slot + 1}" };
+                    threads[i].Start();
+                }
+                foreach (var t in threads) t.Join();
+                batchMs = batchSw.ElapsedMilliseconds;
+
+                // Overlays are drawn after the verdicts, off the timed path (as in the live pipeline).
                 Parallel.For(0, frameCount, i =>
                 {
-                    string detector = slotConfigs[i].Detector;
-                    bool skipGeo = detector != "MaskRCNN";
-                    results[i] = _service.InspectMaskRCNN(copies[i], slotConfigs[i].TriggerGroup, skipGeo, slot: i);
+                    try { _service.BuildOverlay(results[i], copies[i], slotConfigs[i].Slot); }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[Analyze] CAM {i + 1}: overlay failed: {ex.Message}");
+                        results[i].OverlayImage = copies[i];
+                    }
                 });
-                batchMs = batchSw.ElapsedMilliseconds;
 
                 for (int i = 0; i < frameCount; i++)
                 {
@@ -677,6 +1110,8 @@ namespace RoboViz
             UpdateAnalysisResults(results, batchMs);
 
             StatusText.Text = $"Model: ready  [{_service!.ActiveProvider}]  ({_service.CurrentModel})";
+            StatusText.Foreground = ReadyGreen;
+            ShowModelMismatch(results, Enumerable.Range(0, results.Length).Select(i => i < _cameraSlots.Length ? _cameraSlots[i].Slot : i).ToArray());
             BtnAnalyze.IsEnabled = true;
         }
 
@@ -692,17 +1127,7 @@ namespace RoboViz
                     _imageDisplays[i].Source = InspectionService.BitmapToBitmapSource(r.OverlayImage);
                 _verdictLabels[i].Text = r.Verdict;
                 _verdictLabels[i].Foreground = VerdictColorMap.GetValueOrDefault(r.Verdict, NormalGray);
-
-                // Show score vs threshold on PatchCore camera tiles
-                if (GetDetectorForCamera(i) == "PatchCore" && r.DetectorType == "PatchCore")
-                {
-                    _scoreLabels[i].Text = $"Score: {r.AnomalyScore:F2}  |  Threshold: {r.AnomalyThreshold:F2}";
-                    _scoreLabels[i].Foreground = r.HasDefect ? FailRed : PassGreen;
-                }
-                else
-                {
-                    _scoreLabels[i].Text = "";
-                }
+                _scoreLabels[i].Text = DefectSummary(r);
             }
 
             // Show READY in the banner (per-cam verdicts stay on each image tile)
@@ -710,73 +1135,84 @@ namespace RoboViz
             VerdictText.Foreground = ReadyGreen;
             VerdictBorder.Background = VerdictNeutralBg;
 
-            PopulateMetricsTable(results[0].MetricResults);
-
-            string[] camTypes = new string[count];
+            // Metric panel: show CAM 1 (slot 0) in "Value 1" and CAM 2 (slot 1) in "Value 2".
+            // Slots 2/3 are skip-geo so they have no MetricResults to display here.
+            List<MetricEvalResult>? cam1 = null, cam2 = null;
             for (int i = 0; i < count; i++)
-                camTypes[i] = GetDetectorForCamera(i) == "MaskRCNN" ? "MRCNN" : "PCore";
+            {
+                var slot = i < _cameraSlots.Length ? _cameraSlots[i].Slot : i;
+                if (slot == 0) cam1 = results[i].MetricResults;
+                else if (slot == 1) cam2 = results[i].MetricResults;
+            }
+            PopulateMetricsTable(cam1, cam2);
+
             var timing = new System.Text.StringBuilder();
-            timing.Append($"BATCH ({count} frames): {batchMs} ms total  |  ");
+            timing.Append($"BATCH ({count} frames, verdict only - overlay excluded): {batchMs} ms total  |  ");
             timing.AppendLine($"Avg: {batchMs / count} ms/frame");
             for (int i = 0; i < count; i++)
             {
                 if (i > 0) timing.Append("  |  ");
-                timing.Append($"CAM {i + 1} ({camTypes[i]}): {results[i].TotalMs} ms");
-            }
-            timing.AppendLine();
-            timing.Append("PatchCore");
-            for (int i = 0; i < count; i++)
-            {
-                if (GetDetectorForCamera(i) == "PatchCore")
-                    timing.Append($"  CAM {i + 1}: {results[i].AnomalyScore:F2}  |");
-            }
-            for (int i = 0; i < count; i++)
-            {
-                if (GetDetectorForCamera(i) == "PatchCore")
-                {
-                    timing.Append($"  Threshold: {results[i].AnomalyThreshold:F2}");
-                    break;
-                }
+                timing.Append($"CAM {i + 1}: {results[i].TotalMs} ms");
             }
             CycleTimeText.Text = timing.ToString();
 
-            // Write 4-coil rejection output using trigger_config.json addresses + delays
-            // Fire-and-forget on background thread — never block the UI
-            if (_modbus?.IsConnected == true)
+            // Write manual output coils using trigger_config.json.
+            // Also mirror READY handshake behavior used by TriggerService:
+            // READY=0 while processing manual output writes, READY=1 when done.
+            var outputs = EnsureOutputService();
+            var oc = EnsureTriggerConfig().OutputCoils;
+
+            // Build slot→verdict map
+            var verdicts = new Dictionary<int, string>();
+            for (int i = 0; i < count; i++)
+                verdicts[i] = results[i].Verdict;
+
+            bool group1Used = _cameraSlots.Take(count).Any(c => c.TriggerGroup == 1);
+            bool group2Used = _cameraSlots.Take(count).Any(c => c.TriggerGroup == 2);
+
+            Task.Run(() =>
             {
-                var modbus = _modbus;
-                var oc = TriggerConfig.Load().OutputCoils;
+                var activated = new List<string>();
+                bool allOk = true;
+                string? lastError = null;
 
-                // Build slot→verdict map
-                var verdicts = new Dictionary<int, string>();
-                for (int i = 0; i < count; i++)
-                    verdicts[i] = results[i].Verdict;
-
-                Task.Run(() =>
+                try
                 {
-                    var activated = new List<string>();
-                    bool allOk = true;
-                    string? lastError = null;
+                    Debug.WriteLine($"[Analyze] UpdateAnalysisResults: verdicts count={verdicts.Count}, group1Used={group1Used}, group2Used={group2Used}");
+                    for (int i = 0; i < count; i++)
+                        Debug.WriteLine($"[Analyze] Slot {i}: verdict='{verdicts.GetValueOrDefault(i, "NONE")}'");
+
+                    if (group1Used) SetManualReadyOutput(outputs, OutputChannel.ReadyT1, ready: false, "T1");
+                    if (group2Used) SetManualReadyOutput(outputs, OutputChannel.ReadyT2, ready: false, "T2");
 
                     // Sensor 3001 logic: CAM 1 (slot 0)
                     verdicts.TryGetValue(0, out string? cam1V);
+                    Debug.WriteLine($"[Analyze] CAM 1 verdict: '{cam1V}'");
                     if (cam1V == "REWORK")
                     {
-                        if (ActivateManualCoil(modbus, oc.Cam1_ReworkCoil, oc.Cam1_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
+                        Debug.WriteLine($"[Analyze] CAM 1 REWORK -> activating Cam1Rework");
+                        if (ActivateManualOutput(outputs, OutputChannel.Cam1Rework, oc.Cam1_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
                             activated.Add($"Cam1_Rework@{oc.Cam1_ReworkCoil}");
                         else { allOk = false; lastError = err; }
                     }
                     else if (cam1V == "REJECT")
                     {
-                        if (ActivateManualCoil(modbus, oc.Cam1_RejectCoil, oc.Cam1_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
+                        Debug.WriteLine($"[Analyze] CAM 1 REJECT -> activating Cam1Reject");
+                        if (ActivateManualOutput(outputs, OutputChannel.Cam1Reject, oc.Cam1_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
                             activated.Add($"Cam1_Reject@{oc.Cam1_RejectCoil}");
                         else { allOk = false; lastError = err; }
+                    }
+                    else
+                    {
+                        Debug.WriteLine($"[Analyze] CAM 1 PASS or null -> no output");
                     }
 
                     // Sensor 3002 logic: CAM 2 (slot 1, top), CAM 3 (slot 2, side), CAM 4 (slot 3, side)
                     verdicts.TryGetValue(1, out string? cam2V);
                     verdicts.TryGetValue(2, out string? cam3V);
                     verdicts.TryGetValue(3, out string? cam4V);
+
+                    Debug.WriteLine($"[Analyze] CAM 2 verdict: '{cam2V}', CAM 3 verdict: '{cam3V}', CAM 4 verdict: '{cam4V}'");
 
                     bool anyReject = cam2V == "REJECT" || cam3V == "REJECT" || cam4V == "REJECT";
                     bool cam2Rework = cam2V == "REWORK";
@@ -786,98 +1222,147 @@ namespace RoboViz
                     {
                         if (anyReject)
                         {
-                            if (ActivateManualCoil(modbus, oc.Cam234_RejectCoil, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
+                            Debug.WriteLine($"[Analyze] Reject priority + anyReject -> activating Cam234Reject");
+                            if (ActivateManualOutput(outputs, OutputChannel.Cam234Reject, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
                                 activated.Add($"Cam234_Reject@{oc.Cam234_RejectCoil}");
                             else { allOk = false; lastError = err; }
                         }
                         else if (cam2Rework)
                         {
-                            if (ActivateManualCoil(modbus, oc.Cam2_ReworkCoil, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
+                            Debug.WriteLine($"[Analyze] Reject priority + cam2Rework -> activating Cam2Rework");
+                            if (ActivateManualOutput(outputs, OutputChannel.Cam2Rework, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
                                 activated.Add($"Cam2_Rework@{oc.Cam2_ReworkCoil}");
                             else { allOk = false; lastError = err; }
+                        }
+                        else
+                        {
+                            Debug.WriteLine($"[Analyze] Reject priority + all PASS -> no output");
                         }
                     }
                     else
                     {
-                        if (anyReject)
-                        {
-                            if (ActivateManualCoil(modbus, oc.Cam234_RejectCoil, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
-                                activated.Add($"Cam234_Reject@{oc.Cam234_RejectCoil}");
-                            else { allOk = false; lastError = err; }
-                        }
+                        // Rework priority (same rule as TriggerService.TryDecide): a CAM 2 REWORK makes the part
+                        // REWORK - only the rework coil fires, even when CAM 3/4 (Mask R-CNN, which never says
+                        // REWORK) report REJECT. Otherwise any REJECT fires the reject coil.
                         if (cam2Rework)
                         {
-                            if (ActivateManualCoil(modbus, oc.Cam2_ReworkCoil, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
+                            Debug.WriteLine($"[Analyze] Rework priority + cam2Rework -> activating Cam2Rework only");
+                            if (ActivateManualOutput(outputs, OutputChannel.Cam2Rework, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
                                 activated.Add($"Cam2_Rework@{oc.Cam2_ReworkCoil}");
                             else { allOk = false; lastError = err; }
                         }
-                    }
-
-                    string summary = activated.Count > 0 ? string.Join(", ", activated) : "no coil needed";
-                    Dispatcher.BeginInvoke(() =>
-                    {
-                        if (activated.Count > 0 && allOk)
+                        else if (anyReject)
                         {
-                            ModbusStatusText.Text = $"Sent: {summary}";
-                            ModbusStatusText.Foreground = ReadyGreen;
-                        }
-                        else if (activated.Count > 0)
-                        {
-                            ModbusStatusText.Text = $"Partial: {summary} | err: {lastError}";
-                            ModbusStatusText.Foreground = ErrorRed;
+                            Debug.WriteLine($"[Analyze] Rework priority + anyReject -> activating Cam234Reject");
+                            if (ActivateManualOutput(outputs, OutputChannel.Cam234Reject, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
+                                activated.Add($"Cam234_Reject@{oc.Cam234_RejectCoil}");
+                            else { allOk = false; lastError = err; }
                         }
                         else
                         {
-                            ModbusStatusText.Text = $"All PASS — {summary}";
-                            ModbusStatusText.Foreground = ReadyGreen;
+                            Debug.WriteLine($"[Analyze] Rework priority + all PASS -> no output");
                         }
-                    });
+                    }
+                }
+                finally
+                {
+                    if (group1Used) SetManualReadyOutput(outputs, OutputChannel.ReadyT1, ready: true, "T1");
+                    if (group2Used) SetManualReadyOutput(outputs, OutputChannel.ReadyT2, ready: true, "T2");
+                }
+
+                string summary = activated.Count > 0 ? string.Join(", ", activated) : "no output needed";
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (activated.Count > 0 && allOk)
+                    {
+                        ModbusStatusText.Text = $"Sent: {summary}";
+                        ModbusStatusText.Foreground = ReadyGreen;
+                    }
+                    else if (activated.Count > 0)
+                    {
+                        ModbusStatusText.Text = $"Partial: {summary} | err: {lastError}";
+                        ModbusStatusText.Foreground = ErrorRed;
+                    }
+                    else
+                    {
+                        ModbusStatusText.Text = $"All PASS — {summary}";
+                        ModbusStatusText.Foreground = ReadyGreen;
+                    }
                 });
+            });
+        }
+
+        private static void SetManualReadyOutput(OutputCommunicationService outputs, OutputChannel channel, bool ready, string label)
+        {
+            if (!outputs.Write(channel, ready))
+            {
+                Debug.WriteLine($"[Analyze] Ready_{label}={(ready ? 1 : 0)} write FAILED: {outputs.LastError}");
+            }
+            else
+            {
+                Debug.WriteLine($"[Analyze] Ready_{label}={(ready ? 1 : 0)} ({channel})");
             }
         }
 
         /// <summary>
-        /// Activate a single coil for manual Analyze testing: delay → ON → duration → OFF.
+        /// Activate a single output for manual Analyze testing: delay → ON → duration → OFF.
         /// Runs on a background thread (called inside Task.Run).
         /// </summary>
-        private static bool ActivateManualCoil(ModbusService modbus, ushort coilAddress, int delayMs, int durationMs, out string? error)
+        private static bool ActivateManualOutput(OutputCommunicationService outputs, OutputChannel channel, int delayMs, int durationMs, out string? error)
         {
             try
             {
                 if (delayMs > 0)
                     Thread.Sleep(delayMs);
 
-                if (!modbus.WriteSingleCoil(coilAddress, true))
+                if (!outputs.Write(channel, true))
                 {
-                    error = $"Write ON failed @{coilAddress}: {modbus.LastError}";
+                    error = $"Write ON failed: {outputs.LastError}";
                     return false;
                 }
 
-                Debug.WriteLine($"[Analyze] Coil {coilAddress} ON (delay={delayMs}ms)");
+                Debug.WriteLine($"[Analyze] {channel} ON (delay={delayMs}ms)");
 
                 if (durationMs > 0)
                     Thread.Sleep(durationMs);
 
-                if (!modbus.WriteSingleCoil(coilAddress, false))
+                if (!outputs.Write(channel, false))
                 {
-                    error = $"Write OFF failed @{coilAddress}: {modbus.LastError}";
+                    error = $"Write OFF failed: {outputs.LastError}";
                     return false;
                 }
 
-                Debug.WriteLine($"[Analyze] Coil {coilAddress} OFF (held {durationMs}ms)");
+                Debug.WriteLine($"[Analyze] {channel} OFF (held {durationMs}ms)");
                 error = null;
                 return true;
             }
             catch (Exception ex)
             {
-                error = $"Coil {coilAddress} exception: {ex.Message}";
+                error = $"{channel} exception: {ex.Message}";
                 return false;
             }
+        }
+
+        private void ChkAutoStart_Changed(object sender, RoutedEventArgs e)
+        {
+            if (ChkAutoStart.IsChecked == true)
+                App.RegisterAutoStart();
+            else
+                App.RemoveAutoStart();
+        }
+
+        private void ChkSaveFrames_Changed(object sender, RoutedEventArgs e)
+        {
+            _frameSaver.Enabled = ChkSaveFrames.IsChecked == true;
+            ChkSaveFrames.ToolTip = _frameSaver.RootFolder;
+            MaskRCNNDetector.LogDiag($"[FrameSaver] {(_frameSaver.Enabled ? "ON" : "OFF")} -> {_frameSaver.RootFolder}");
         }
 
         protected override void OnClosed(EventArgs e)
         {
             _triggerService?.Dispose();
+            _frameSaver.Dispose(); // flush queued frames (up to 5 s)
+            _outputService?.Dispose();
             _cameraManager?.Dispose();
             _modbus?.Dispose();
             _service?.Dispose();
@@ -957,16 +1442,45 @@ namespace RoboViz
             }
         }
 
+        // Stop Trigger button disabled 2026-07-24 (see docs/fix-log.md) — this handler is
+        // now unreachable from the UI, kept only so the Stop Trigger flow can be restored
+        // by uncommenting the button in MainWindow.xaml.
         private void TriggerStop_Click(object sender, RoutedEventArgs e)
         {
             _triggerService?.Stop();
             _triggerService?.Dispose();
             _triggerService = null;
             BtnTriggerStart.IsEnabled = true;
-            BtnTriggerStop.IsEnabled = false;
+            // BtnTriggerStop.IsEnabled = false; // Stop Trigger button disabled 2026-07-24 — see docs/fix-log.md
             TriggerStatusText.Text = "Stopped";
             TriggerStatusText.Foreground = DimGray;
             TriggerPollText.Text = "";
+        }
+
+        /// <summary>
+        /// Status line warning while parts look like the other part model (wrong MODEL button). Those parts are judged
+        /// with the matching model's limits meanwhile; the warning stays until the model is switched or a measured
+        /// part matches the selected model again.
+        /// </summary>
+        private void ShowModelMismatch(InspectionResult[] results, int[] slots)
+        {
+            if (_service == null) return;
+            int k = Array.FindIndex(results, r => r.ModelMismatch != null);
+            if (k >= 0)
+            {
+                int slot = k < slots.Length ? slots[k] : k;
+                StatusText.Text = $"WARNING: CAM {slot + 1} {results[k].ModelMismatch} - click {results[k].JudgedWithModel}";
+                StatusText.Foreground = WarningAmber;
+                _mismatchShown = true;
+                return;
+            }
+            // Cleared only by a part that was measured with the selected model's limits (not by side views / edge rings).
+            if (_mismatchShown && results.Any(r => r.JudgedWithModel == _service.CurrentModel))
+            {
+                _mismatchShown = false;
+                StatusText.Text = $"Model: ready  [{_service.ActiveProvider}]  ({_service.CurrentModel})";
+                StatusText.Foreground = ReadyGreen;
+            }
         }
 
         private void OnTriggerResult(TriggerResultEvent evt)
@@ -999,29 +1513,35 @@ namespace RoboViz
 
                 _verdictLabels[slot].Text = r.Verdict;
                 _verdictLabels[slot].Foreground = VerdictColorMap.GetValueOrDefault(r.Verdict, NormalGray);
-
-                // Show score vs threshold on PatchCore camera tiles
-                if (GetDetectorForCamera(slot) == "PatchCore" && r.DetectorType == "PatchCore")
-                {
-                    _scoreLabels[slot].Text = $"Score: {r.AnomalyScore:F2}  |  Threshold: {r.AnomalyThreshold:F2}";
-                    _scoreLabels[slot].Foreground = r.HasDefect ? FailRed : PassGreen;
-                }
-                else
-                {
-                    _scoreLabels[slot].Text = "";
-                }
+                _scoreLabels[slot].Text = DefectSummary(r);
             }
 
             // Update metrics table from first result
             if (evt.Results.Length > 0)
-                PopulateMetricsTable(evt.Results[0].MetricResults);
+            {
+                List<MetricEvalResult>? cam1 = null, cam2 = null;
+                for (int i = 0; i < evt.Results.Length && i < evt.Slots.Length; i++)
+                {
+                    int slot = evt.Slots[i];
+                    if (slot == 0) cam1 = evt.Results[i].MetricResults;
+                    else if (slot == 1) cam2 = evt.Results[i].MetricResults;
+                }
+                PopulateMetricsTable(cam1, cam2);
+            }
+
+            ShowModelMismatch(evt.Results, evt.Slots);
 
             string modbusInfo = evt.ModbusWriteOk
                 ? $"coils: {evt.CoilsActivated}"
                 : (evt.CoilsActivated != null ? $"coil error: {evt.ModbusError}" : (evt.ModbusError ?? "no coil needed"));
             string verdicts = string.Join("/", evt.Results.Select(r => r.Verdict));
+            string saveInfo = _frameSaver.Enabled
+                ? $" | saved {_frameSaver.SavedCount}, dropped {_frameSaver.DroppedCount}"
+                : "";
             TriggerStatusText.Text =
-                $"{pair}: {verdicts} | {evt.BatchMs}ms | {modbusInfo}";
+                $"{pair}: {verdicts} | {evt.BatchMs}ms" +
+                (evt.CaptureToVerdictMs is double c2v ? $" (part under camera -> verdict {c2v:F0}ms)" : "") +
+                $" | {modbusInfo}{saveInfo}";
             TriggerStatusText.Foreground = ReadyGreen;
         }
     }

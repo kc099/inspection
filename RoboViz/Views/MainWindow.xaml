@@ -161,7 +161,7 @@
                 <Border x:Name="CamBorder2" Grid.Row="1" Grid.Column="0" Style="{StaticResource ImageFrame}">
                     <Grid>
                         <Image x:Name="ImageDisplay2" Stretch="Uniform" Margin="6"/>
-                    <TextBlock x:Name="CamLabel2" Text="CAM 3 [PatchCore]" FontFamily="{StaticResource Montserrat}"
+                    <TextBlock x:Name="CamLabel2" Text="CAM 3 [MaskRCNN]" FontFamily="{StaticResource Montserrat}"
                                    FontSize="10" FontWeight="Bold" Foreground="#FF505058"
                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10,8"/>
                         <TextBlock x:Name="VerdictLabel2" Text=""
@@ -179,7 +179,7 @@
                 <Border x:Name="CamBorder3" Grid.Row="1" Grid.Column="1" Style="{StaticResource ImageFrame}">
                     <Grid>
                         <Image x:Name="ImageDisplay3" Stretch="Uniform" Margin="6"/>
-                    <TextBlock x:Name="CamLabel3" Text="CAM 4 [PatchCore]" FontFamily="{StaticResource Montserrat}"
+                    <TextBlock x:Name="CamLabel3" Text="CAM 4 [MaskRCNN]" FontFamily="{StaticResource Montserrat}"
                                    FontSize="10" FontWeight="Bold" Foreground="#FF505058"
                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10,8"/>
                         <TextBlock x:Name="VerdictLabel3" Text=""
@@ -227,6 +227,11 @@
                                       Content="Show Overlay" IsChecked="False"
                                       Foreground="#FFC8C8CD" FontFamily="{StaticResource Montserrat}"
                                       FontSize="13" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkSaveFrames"
+                                      Content="Save Frames" IsChecked="False"
+                                      Checked="ChkSaveFrames_Changed" Unchecked="ChkSaveFrames_Changed"
+                                      Foreground="#FFC8C8CD" FontFamily="{StaticResource Montserrat}"
+                                      FontSize="13" VerticalAlignment="Center" Margin="16,0,0,0"/>
                             <TextBlock Text="CAMERAS" FontFamily="{StaticResource Montserrat}"
                                        FontSize="11" FontWeight="Bold" Foreground="#FF6E6E76"
                                        VerticalAlignment="Center" Margin="24,0,8,0"/>
@@ -277,6 +282,29 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Defect filter: minimum Mask R-CNN mask area -->
+                    <Border Background="#FF1C1C24" CornerRadius="8"
+                            BorderBrush="#FF2A2A34" BorderThickness="1" Padding="10,8"
+                            Margin="0,0,0,16">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="DEFECT FILTER" FontFamily="{StaticResource Montserrat}"
+                                       FontSize="11" FontWeight="Bold" Foreground="#FF6E6E76"
+                                       VerticalAlignment="Center" Margin="0,0,14,0"/>
+                            <TextBlock Text="Min mask area" FontFamily="{StaticResource Montserrat}"
+                                       Foreground="#FF42A5F5" FontSize="12"
+                                       VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox x:Name="TxtMinDefectArea" Text="0" Width="70"
+                                     KeyDown="TxtMinDefectArea_KeyDown" LostFocus="TxtMinDefectArea_LostFocus"
+                                     ToolTip="A Mask R-CNN detection (score &gt;= 0.5) counts as a defect only when its mask covers at least this many pixels of the 512x384 model image. Smaller patches are ignored and drawn dim yellow in the overlay. 0 = off. Press Enter, then Analyze. Not saved: put the value in trigger_config.json (MinDefectAreaPx)."
+                                     FontFamily="{StaticResource ShareTechMono}" FontSize="12"
+                                     Background="#FF252530" Foreground="#FFC8C8CD"
+                                     BorderBrush="#FF353540" Padding="4,2"/>
+                            <TextBlock Text="px of 512x384  (0 = off, Enter to apply)" FontFamily="{StaticResource Montserrat}"
+                                       Foreground="#FF6E6E76" FontSize="11"
+                                       VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Camera Configuration Summary -->
                     <Border Background="#FF1C1C24" CornerRadius="8"
                             BorderBrush="#FF2A2A34" BorderThickness="1" Padding="10,8"
@@ -317,23 +345,27 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="160"/>
                                     <ColumnDefinition Width="80"/>
-                                    <ColumnDefinition Width="120"/>
-                                    <ColumnDefinition Width="120"/>
+                                    <ColumnDefinition Width="80"/>
+                                    <ColumnDefinition Width="110"/>
+                                    <ColumnDefinition Width="110"/>
                                     <ColumnDefinition Width="60"/>
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="Metric"
                                            FontFamily="{StaticResource Montserrat}"
                                            Foreground="#FF505058" FontSize="11" FontWeight="Bold"/>
-                                <TextBlock Grid.Column="1" Text="Value"
-                                           FontFamily="{StaticResource Montserrat}"
-                                           Foreground="#FF505058" FontSize="11" FontWeight="Bold"/>
-                                <TextBlock Grid.Column="2" Text="Min (3001/3002)"
+                                <TextBlock Grid.Column="1" Text="Value 1 (CAM1)"
                                            FontFamily="{StaticResource Montserrat}"
                                            Foreground="#FF505058" FontSize="10" FontWeight="Bold"/>
-                                <TextBlock Grid.Column="3" Text="Max (3001/3002)"
+                                <TextBlock Grid.Column="2" Text="Value 2 (CAM2)"
                                            FontFamily="{StaticResource Montserrat}"
                                            Foreground="#FF505058" FontSize="10" FontWeight="Bold"/>
-                                <TextBlock Grid.Column="4" Text="Status"
+                                <TextBlock Grid.Column="3" Text="Min (3001/3002)"
+                                           FontFamily="{StaticResource Montserrat}"
+                                           Foreground="#FF505058" FontSize="10" FontWeight="Bold"/>
+                                <TextBlock Grid.Column="4" Text="Max (3001/3002)"
+                                           FontFamily="{StaticResource Montserrat}"
+                                           Foreground="#FF505058" FontSize="10" FontWeight="Bold"/>
+                                <TextBlock Grid.Column="5" Text="Status"
                                            FontFamily="{StaticResource Montserrat}"
                                            Foreground="#FF505058" FontSize="11" FontWeight="Bold"/>
                             </Grid>
@@ -345,8 +377,9 @@
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="160"/>
                                                 <ColumnDefinition Width="80"/>
-                                                <ColumnDefinition Width="120"/>
-                                                <ColumnDefinition Width="120"/>
+                                                <ColumnDefinition Width="80"/>
+                                                <ColumnDefinition Width="110"/>
+                                                <ColumnDefinition Width="110"/>
                                                 <ColumnDefinition Width="60"/>
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Text="{Binding Label}"
@@ -356,13 +389,17 @@
                                                        FontFamily="{StaticResource ShareTechMono}"
                                                        Foreground="{Binding ValueColor}" FontSize="13"
                                                        FontWeight="Bold"/>
-                                            <TextBlock Grid.Column="2" Text="{Binding LoText}"
+                                            <TextBlock Grid.Column="2" Text="{Binding Value2Text}"
+                                                       FontFamily="{StaticResource ShareTechMono}"
+                                                       Foreground="{Binding Value2Color}" FontSize="13"
+                                                       FontWeight="Bold"/>
+                                            <TextBlock Grid.Column="3" Text="{Binding LoText}"
                                                        FontFamily="{StaticResource ShareTechMono}"
                                                        Foreground="#FF6E6E76" FontSize="11"/>
-                                            <TextBlock Grid.Column="3" Text="{Binding HiText}"
+                                            <TextBlock Grid.Column="4" Text="{Binding HiText}"
                                                        FontFamily="{StaticResource ShareTechMono}"
                                                        Foreground="#FF6E6E76" FontSize="11"/>
-                                            <TextBlock Grid.Column="4" Text="{Binding StatusText}"
+                                            <TextBlock Grid.Column="5" Text="{Binding StatusText}"
                                                        FontFamily="{StaticResource ShareTechMono}"
                                                        Foreground="{Binding StatusColor}" FontSize="13"
                                                        FontWeight="Bold"/>
@@ -494,10 +531,14 @@
                                         Width="120" Height="32"
                                         Click="TriggerStart_Click" Background="#FF2E7D32"
                                         Style="{StaticResource ActionButton}"/>
+                                <!-- Stop Trigger button disabled 2026-07-24: reduces exposure to the
+                                     TriggerService Stop()/Dispose() race (bug-review-findings.md #2)
+                                     to the app-close path only. See docs/fix-log.md.
                                 <Button x:Name="BtnTriggerStop" Content="Stop Trigger"
                                         Width="120" Height="32" Margin="10,0,0,0"
                                         Click="TriggerStop_Click" Background="#FF616161"
                                         Style="{StaticResource ActionButton}" IsEnabled="False"/>
+                                -->
                             </StackPanel>
 
                             <TextBlock x:Name="TriggerStatusText" Text="Stopped"
@@ -509,6 +550,21 @@
                                        FontFamily="{StaticResource ShareTechMono}"
                                        Foreground="#FF505058" FontSize="10"
                                        Margin="0,4,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- App Settings -->
+                    <Border Background="#FF18181E" CornerRadius="10" Padding="14,12" Margin="0,0,0,14"
+                            BorderBrush="#FF2A2A34" BorderThickness="1">
+                        <StackPanel>
+                            <TextBlock Text="APP SETTINGS"
+                                       FontFamily="{StaticResource Montserrat}"
+                                       Foreground="#FF6E6E76" FontSize="11" FontWeight="Bold"
+                                       Margin="0,0,0,8"/>
+                            <CheckBox x:Name="ChkAutoStart" Content="Start on Windows login"
+                                      FontFamily="{StaticResource Montserrat}"
+                                      Foreground="#FFC8C8CD" FontSize="12"
+                                      Checked="ChkAutoStart_Changed" Unchecked="ChkAutoStart_Changed"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -7,17 +7,29 @@
   "OutputCoilAddress": 3003,
   "CaptureDelayMs": 400,
   "PollIntervalMs": 200,
+  "CommunicationMode": "http",
+  "Cam1GeoMethod": "yolo",
+  "MinDefectAreaPx": 80,
+  "CameraTriggerMode": "hardware",
   "OutputCoils": {
-    "Cam1_ReworkCoil": 4001,
-    "Cam1_RejectCoil": 4002,
-    "Cam234_RejectCoil": 4003,
-    "Cam2_ReworkCoil": 4004,
-    "Cam1_ReworkDelayMs": 100,
-    "Cam1_RejectDelayMs": 100,
-    "Cam234_RejectDelayMs": 100,
-    "Cam2_ReworkDelayMs": 100,
+    "Cam1_ReworkCoil": 3,
+    "Cam1_RejectCoil": 4,
+    "Cam234_RejectCoil": 5,
+    "Cam2_ReworkCoil": 6,
+    "Cam1_ReworkDelayMs": 1120,   
+    "Cam1_RejectDelayMs": 1780,   
+    "Cam234_RejectDelayMs": 1626, 
+    "Cam2_ReworkDelayMs": 1426,   
     "CoilOnDurationMs": 200,
-    "ConflictPriority": "reject"
+    "ConflictPriority": "rework",
+    "ReadyCoil_T2": 2
+  },
+  "HttpOutputs": {
+    "ReadyCoil_T1": "http://192.168.4.1/1",
+    "ReadyCoil_T2": "http://192.168.4.1/2", 
+    "Cam1_ReworkCoil": "http://192.168.4.1/6",
+    "Cam1_RejectCoil": "http://192.168.4.1/5",
+    "Cam234_RejectCoil": "http://192.168.4.1/3",
+    "Cam2_ReworkCoil": "http://192.168.4.1/4"
   }
 }
-	

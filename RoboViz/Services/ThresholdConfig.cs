@@ -20,13 +20,16 @@ public static class ThresholdConfig
         new("circularity_inner", "Inner Circularity", "",  "min",   3, "rework"),
         new("center_dist",       "Center Distance",  "px", "max",   1, "reject"),
         new("eccentricity_pct",  "Eccentricity",     "%",  "max",   2, "reject"),
+        // Thinnest point of the ring wall. Below the limit material is missing (broken edge, cut): REJECT, and it
+        // wins over rework metrics - a broken edge also lowers circularity, which alone would say REWORK.
+        new("min_wall",          "Min Wall",         "px", "min",   1, "reject", OverridesRework: true),
     ];
 
     private static readonly int ReferenceResolution = 2448;
 
     /// <summary>
     /// Load tuned thresholds from a JSON file.
-    /// Only loads the 6 metrics we use.
+    /// Only loads the metrics we use.
     /// </summary>
     public static Dictionary<string, MetricThreshold> LoadThresholds(string jsonPath)
     {
@@ -124,9 +127,53 @@ public static class ThresholdConfig
         return thresholds;
     }
 
+    /// <summary>
+    /// Typical ring size of a part model on one camera: the "mean" column of the outer_radius and inner_radius rows
+    /// of a measurement stats CSV (the good images its limits were made from). Used to notice that the ring under
+    /// the camera is the OTHER part model (wrong model button). Null when the file or one of the rows is missing.
+    /// </summary>
+    public static RingReference? LoadRingReferenceFromCsv(string csvPath)
+    {
+        if (!File.Exists(csvPath)) return null;
+        double? outer = null, inner = null;
+        foreach (var line in File.ReadAllLines(csvPath).Skip(1))
+        {
+            var parts = line.Split(',');
+            if (parts.Length < 2) continue;
+            if (!double.TryParse(parts[1], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double mean)) continue;
+            switch (parts[0].Trim().TrimStart('\uFEFF'))
+            {
+                case "outer_radius": outer = mean; break;
+                case "inner_radius": inner = mean; break;
+            }
+        }
+        return outer is double o && inner is double i ? new RingReference(o, i) : null;
+    }
+
+    /// <summary>
+    /// True when the measured ring is the OTHER part model: its inner radius lies within half the gap between the two
+    /// models' typical inner radii of <paramref name="other"/>'s typical inner radius.
+    /// The hole decides because it separates the models cleanly: on all 1528 CAM1/CAM2 images checked on 2026-12-03
+    /// (E:\StandardElastomersData + the 12-01 session) Model 1 holes are at most 361 px (CAM1) / 346 px (CAM2) and
+    /// Model 2 holes at least 397 / 379 px, against a band edge of ~381 / ~365 px. The outer radius is NOT used: it
+    /// overlaps between the models on CAM1 (12-01 Model 2 parts measured 676-685 px, Model 1 parts up to 692 px, cut
+    /// rings up to 713 px). A part of the selected model would need a hole ~30 px (half the gap) off its typical size
+    /// to be taken for the other model; a failed hole contour (tiny or huge radius) is outside the band and is not
+    /// taken for a model change.
+    /// </summary>
+    public static bool MatchesOtherModel(Dictionary<string, double> normedValues, RingReference selected, RingReference other)
+    {
+        if (!normedValues.TryGetValue("inner_radius", out double inner)) return false;
+        double halfGap = Math.Abs(other.InnerRadius - selected.InnerRadius) / 2.0;
+        return halfGap > 0 && Math.Abs(inner - other.InnerRadius) < halfGap;
+    }
+
     private static void WidenRejectThresholds(Dictionary<string, MetricThreshold> thresholds)
     {
-        var rejectKeys = MetricDefs.Where(m => m.VerdictCategory == "reject").Select(m => m.Key).ToHashSet();
+        // min_wall is not part of inspection_gui.py: its CSV value (p5 column) is already the limit (thinnest good
+        // part minus one 16 px mask cell), so it is not widened.
+        var rejectKeys = MetricDefs.Where(m => m.VerdictCategory == "reject" && m.Key != "min_wall").Select(m => m.Key).ToHashSet();
         foreach (var key in rejectKeys)
         {
             if (!thresholds.TryGetValue(key, out var t)) continue;
@@ -144,6 +191,8 @@ public static class ThresholdConfig
         ["eccentricity_pct"]  = new(0.0, 6.0),
         ["circularity_outer"] = new(0.75, 1.0),
         ["circularity_inner"] = new(0.75, 1.0),
+        // no limit unless the stats CSV has a min_wall row (thickness depends on the part model)
+        ["min_wall"]          = new(0.0, 9999.0),
     };
 
     /// <summary>
@@ -166,7 +215,7 @@ public static class ThresholdConfig
 
         var normed = new Dictionary<string, double>(raw);
         // Only linear metrics are scaled (matches METRIC_SCALE_TYPE in Python)
-        string[] linearKeys = ["outer_radius", "inner_radius", "center_dist"];
+        string[] linearKeys = ["outer_radius", "inner_radius", "center_dist", "min_wall"];
         foreach (var key in linearKeys)
         {
             if (normed.ContainsKey(key))
@@ -185,6 +234,7 @@ public static class ThresholdConfig
         var results = new List<MetricEvalResult>();
         var reworkFails = new List<string>();
         var rejectFails = new List<string>();
+        var overrideFails = new List<string>();
 
         foreach (var def in MetricDefs)
         {
@@ -214,17 +264,24 @@ public static class ThresholdConfig
 
             if (!passed)
             {
-                if (def.VerdictCategory == "rework")
+                if (def.OverridesRework)
+                    overrideFails.Add(def.DisplayName);
+                else if (def.VerdictCategory == "rework")
                     reworkFails.Add(def.DisplayName);
                 else
                     rejectFails.Add(def.DisplayName);
             }
         }
 
-        // Priority: rework first, then reject
+        // Priority: a thin wall (missing material) is REJECT whatever else fails; then rework; then reject
         string verdict;
         var failReasons = new List<string>();
-        if (reworkFails.Count > 0)
+        if (overrideFails.Count > 0)
+        {
+            verdict = "REJECT";
+            failReasons = [.. overrideFails, .. rejectFails, .. reworkFails];
+        }
+        else if (reworkFails.Count > 0)
         {
             verdict = "REWORK";
             failReasons = reworkFails;
@@ -242,3 +299,6 @@ public static class ThresholdConfig
         return (results, verdict, failReasons);
     }
 }
+
+/// <summary>Typical outer / inner ring radius (px, at the 2448 px reference resolution) of one part model on one camera.</summary>
+public record RingReference(double OuterRadius, double InnerRadius);

@@ -1,7 +1,22 @@
-RoboViz/bin/
-RoboViz/obj/
+bin/
+obj/
 RoboViz/referencefiles/
-RoboViz/Assets/*.onnx
 .vs/
 RoboViz/MvCameraControlNet_V2
 RoboViz/Assets/background.bmp
+*.zip
+
+# Models: only the ones RoboViz loads are in git, stored with Git LFS (see .gitattributes)
+RoboViz/Assets/*.onnx
+!RoboViz/Assets/maskrcnn_oring_combined.onnx
+!RoboViz/Assets/maskrcnn_oring_combined_op15.onnx
+!RoboViz/Assets/yolo11n_seg_contour.onnx
+
+# Written by RoboViz on each PC (Models/ConfigPaths.cs): this line's camera serials / settings, the selected model,
+# and the backups / old bin copies made when settings files are taken over at start-up
+RoboViz/Assets/camera_slots.json
+RoboViz/Assets/ui_state.json
+RoboViz/Assets/*.bak
+RoboViz/Assets/*.moved
+RoboViz/Assets/*.tmp
+RoboViz/Assets/backup_*/

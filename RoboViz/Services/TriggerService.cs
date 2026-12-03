@@ -1,67 +1,71 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace RoboViz;
 
 /// <summary>
-/// Producer-consumer trigger pipeline.
-///   Producer: polls two Modbus trigger coils, edge-detects LOW?HIGH.
-///   Consumer: captures camera frames (per-camera delays), runs inference, posts results.
-///   Supports flexible camera-to-trigger mapping via CameraSlotConfig[].
+/// Hardware-trigger inspection pipeline.
+///
+/// One worker thread per armed camera. Each worker blocks until ITS camera delivers a new frame and
+/// immediately inspects it, so a camera's inference starts the moment its own frame arrives (in the factory
+/// CAM4/CAM3 frames arrive ~60-110 ms before the larger CAM2 frame; the previous design waited for CAM2).
+/// Frames of one trigger group that arrive within <see cref="TriggerConfig.SetWindowMs"/> of each other form
+/// one part.
+///
+/// The output coil for a part is fired as soon as the verdicts known so far determine it (e.g. with rework
+/// priority a CAM2 geometry REWORK fires the rework coil without waiting for the CAM3/CAM4 Mask R-CNNs), using
+/// exactly the same verdict-to-coil rules as before. Result overlays, frame saving and the UI update happen
+/// after the decision, off the time-critical path.
 /// </summary>
 public class TriggerService : IDisposable
 {
-    private readonly ModbusService _modbus;
-    private readonly CameraManager? _cameras;
+    private readonly OutputCommunicationService _outputs;
+    private readonly IFrameSource? _cameras;
     private readonly InspectionService? _inspection;
     private readonly TriggerConfig _config;
     private readonly CameraSlotConfig[] _cameraSlots;
     private readonly Action<TriggerResultEvent> _onResult;
-    private readonly Action<TriggerPollStatus>? _onPollStatus;
-    private readonly bool _ownsModbus;
+    private readonly FrameSaver? _frameSaver;
 
-    private BlockingCollection<TriggerEvent> _queue = new(boundedCapacity: 16);
-    private Thread? _producerThread;
-    private Thread? _consumerThread;
+    private readonly Dictionary<int, GroupPipeline> _groups = [];
+    private Thread[] _workers = [];
     private volatile bool _running;
-
-    // Edge detection: only trigger on LOW?HIGH transition
-    private bool _prevTrigger1;
-    private bool _prevTrigger2;
 
     public bool IsRunning => _running;
 
-    /// <param name="modbus">Already-connected ModbusService instance.</param>
-    /// <param name="cameras">CameraManager instance, or null if cameras not streaming.</param>
+    /// <summary>Raised (on a worker thread) as soon as the output decision for a part is known.</summary>
+    public event Action<CoilDecision>? CoilDecided;
+
+    /// <param name="outputs">Shared output transport for Modbus or HTTP writes.</param>
+    /// <param name="cameras">Frame source (CameraManager), or null if cameras not streaming.</param>
     /// <param name="inspection">InspectionService, or null if model not loaded.</param>
     /// <param name="config">Trigger configuration from file.</param>
     /// <param name="cameraSlots">Per-camera configuration (detector, trigger group, delay).</param>
-    /// <param name="onResult">Callback invoked on the consumer thread with results (caller must marshal to UI).</param>
-    /// <param name="onPollStatus">Optional callback invoked every poll cycle with read status (caller must marshal to UI).</param>
-    /// <param name="ownsModbus">If true (default), Dispose will also dispose the ModbusService.</param>
+    /// <param name="onResult">Callback invoked on a worker thread with results (caller must marshal to UI).</param>
+    /// <param name="onPollStatus">Unused; kept for backward compatibility.</param>
+    /// <param name="frameSaver">Optional background archiver for captured frames (null = never save).</param>
     public TriggerService(
-        ModbusService modbus,
-        CameraManager? cameras,
+        OutputCommunicationService outputs,
+        IFrameSource? cameras,
         InspectionService? inspection,
         TriggerConfig config,
         CameraSlotConfig[] cameraSlots,
         Action<TriggerResultEvent> onResult,
         Action<TriggerPollStatus>? onPollStatus = null,
-        bool ownsModbus = true)
+        FrameSaver? frameSaver = null)
     {
-        _modbus = modbus;
+        _outputs = outputs;
         _cameras = cameras;
         _inspection = inspection;
         _config = config;
         _cameraSlots = cameraSlots;
         _onResult = onResult;
-        _onPollStatus = onPollStatus;
-        _ownsModbus = ownsModbus;
+        _frameSaver = frameSaver;
+        _ = onPollStatus;
 
         string camStatus = cameras == null ? "NULL" : (cameras.IsStreaming ? "streaming" : "initialized");
         string inspStatus = inspection == null ? "NULL" : "loaded";
@@ -75,475 +79,563 @@ public class TriggerService : IDisposable
     {
         if (_running) return;
         _running = true;
-        _prevTrigger1 = false;
-        _prevTrigger2 = false;
 
-        _producerThread = new Thread(ProducerLoop) { IsBackground = true, Name = "TriggerProducer" };
-        _consumerThread = new Thread(ConsumerLoop) { IsBackground = true, Name = "TriggerConsumer" };
-        _producerThread.Start();
-        _consumerThread.Start();
+        if (_cameras == null)
+        {
+            Debug.WriteLine("[TriggerService] No cameras — trigger events will be empty.");
+            MaskRCNNDetector.LogDiag("[Trigger] Started (no cameras).");
+            return;
+        }
 
-        MaskRCNNDetector.LogDiag("[Trigger] Producer-consumer started.");
+        var armed = _cameraSlots.Where(c => c.DeviceIndex >= 0).OrderBy(c => c.Slot).ToArray();
+        foreach (var grp in armed.GroupBy(c => c.TriggerGroup).OrderBy(g => g.Key))
+        {
+            _groups[grp.Key] = new GroupPipeline(this, grp.Key, [.. grp]);
+            // READY = 1: idle and willing to accept the first trigger.
+            SetReady(grp.Key, true);
+        }
+
+        _workers = new Thread[armed.Length];
+        for (int i = 0; i < armed.Length; i++)
+        {
+            var cfg = armed[i];
+            var group = _groups[cfg.TriggerGroup];
+            long startSeq = _cameras.GetFrameSequence(cfg.Slot); // ignore frames from before Start()
+            _workers[i] = new Thread(() => CameraWorkerLoop(cfg, group, startSeq))
+            {
+                IsBackground = true,
+                Name = $"InspectWorker_CAM{cfg.Slot + 1}",
+            };
+            _workers[i].Start();
+        }
+
+        Debug.WriteLine($"[Trigger] Started: {_groups.Count} group(s), {armed.Length} camera worker(s), part window {_config.SetWindowMs} ms.");
+        MaskRCNNDetector.LogDiag($"[Trigger] Started: {_groups.Count} group(s), {armed.Length} camera worker(s) [hardware trigger mode].");
     }
+
+    /// <summary>Kept for backward compatibility; same as <see cref="Start"/>.</summary>
+    public void StartHardwareMode() => Start();
 
     public void Stop()
     {
         if (!_running) return;
         _running = false;
 
-        try { _queue.CompleteAdding(); } catch { }
-
-        // Join on a background thread to avoid freezing the UI.
-        // The producer may be stuck in a 1-second Modbus read timeout.
-        var producer = _producerThread;
-        var consumer = _consumerThread;
-        _producerThread = null;
-        _consumerThread = null;
-
-        if (producer != null || consumer != null)
+        // Drop READY for all groups — system is no longer accepting triggers.
+        foreach (var group in _groups.Keys)
         {
-            _ = Task.Run(() =>
-            {
-                producer?.Join(3000);
-                consumer?.Join(3000);
-                Debug.WriteLine("[Trigger] Background threads joined.");
-            });
+            try { SetReady(group, false); } catch { }
         }
 
-        MaskRCNNDetector.LogDiag("[Trigger] Producer-consumer stopped.");
-    }
-
-    // ?? Producer ??????????????????????????????????????????????
-
-    private void ProducerLoop()
-    {
-        ushort addrT1 = _config.TriggerCoil_Cam13;
-        ushort addrT2 = _config.TriggerCoil_Cam24;
-
-        Debug.WriteLine($"[Trigger] Producer started: T1 coil={addrT1}, T2 coil={addrT2}, poll={_config.PollIntervalMs}ms");
-
-        int consecutiveFailures = 0;
-        const int FlushThreshold = 5;     // flush + rebuild transport
-        const int ReconnectThreshold = 15; // full close + reopen COM port
-
-        while (_running)
+        var workers = _workers;
+        _workers = [];
+        _ = Task.Run(() =>
         {
-            try
-            {
-                var bitsT1 = _modbus.ReadCoils(addrT1, 1);
-                var bitsT2 = _modbus.ReadCoils(addrT2, 1);
-
-                if (bitsT1 == null || bitsT2 == null)
-                {
-                    consecutiveFailures++;
-
-                    if (consecutiveFailures <= 3 || consecutiveFailures % 20 == 0)
-                        Debug.WriteLine($"[Trigger] ReadCoils FAILED (x{consecutiveFailures}): {_modbus.LastError}");
-
-                    // Stage 1: flush buffers + rebuild NModbus transport
-                    if (consecutiveFailures == FlushThreshold)
-                    {
-                        Debug.WriteLine($"[Trigger] {consecutiveFailures} failures � flushing bus...");
-                        _onPollStatus?.Invoke(new TriggerPollStatus(
-                            false, false, false, consecutiveFailures, "Flushing bus..."));
-                        if (_modbus.TryRecover())
-                        {
-                            Debug.WriteLine("[Trigger] Bus flush succeeded, resuming polls.");
-                            _prevTrigger1 = false;
-                            _prevTrigger2 = false;
-                            consecutiveFailures = 0;
-                            Thread.Sleep(_config.PollIntervalMs);
-                            continue;
-                        }
-                    }
-
-                    // Stage 2: full serial port close + reopen
-                    if (consecutiveFailures >= ReconnectThreshold &&
-                        consecutiveFailures % ReconnectThreshold == 0)
-                    {
-                        Debug.WriteLine($"[Trigger] {consecutiveFailures} failures � full reconnect...");
-                        _onPollStatus?.Invoke(new TriggerPollStatus(
-                            false, false, false, consecutiveFailures, "Reconnecting COM port..."));
-                        if (_modbus.TryReconnect())
-                        {
-                            Debug.WriteLine("[Trigger] Full reconnect succeeded, resuming polls.");
-                            _prevTrigger1 = false;
-                            _prevTrigger2 = false;
-                            consecutiveFailures = 0;
-                            Thread.Sleep(_config.PollIntervalMs);
-                            continue;
-                        }
-                    }
-
-                    // Periodic flush retry between reconnect attempts
-                    if (consecutiveFailures > FlushThreshold &&
-                        consecutiveFailures < ReconnectThreshold &&
-                        consecutiveFailures % FlushThreshold == 0)
-                    {
-                        _modbus.TryRecover();
-                    }
-
-                    _onPollStatus?.Invoke(new TriggerPollStatus(
-                        false, false, false, consecutiveFailures, _modbus.LastError));
-
-                    int backoff = Math.Min(_config.PollIntervalMs * 5, 2000);
-                    Thread.Sleep(consecutiveFailures <= 3 ? _config.PollIntervalMs : backoff);
-                    continue;
-                }
-
-                bool t1Now = bitsT1[0];
-                bool t2Now = bitsT2[0];
-
-                if (consecutiveFailures > 0)
-                {
-                    Debug.WriteLine($"[Trigger] Read recovered after {consecutiveFailures} failures.");
-                    consecutiveFailures = 0;
-                }
-
-                _onPollStatus?.Invoke(new TriggerPollStatus(
-                    true, t1Now, t2Now, 0, null));
-
-                // Edge detect: LOW ? HIGH
-                if (t1Now && !_prevTrigger1)
-                {
-                    _queue.TryAdd(new TriggerEvent(TriggerType.Trigger1, DateTime.UtcNow));
-                    Debug.WriteLine($"[Trigger] >>> TRIGGER 1 HIGH at {DateTime.Now:HH:mm:ss.fff}");
-                    MaskRCNNDetector.LogDiag("[Trigger] Trigger 1 detected.");
-                }
-
-                if (t2Now && !_prevTrigger2)
-                {
-                    _queue.TryAdd(new TriggerEvent(TriggerType.Trigger2, DateTime.UtcNow));
-                    Debug.WriteLine($"[Trigger] >>> TRIGGER 2 HIGH at {DateTime.Now:HH:mm:ss.fff}");
-                    MaskRCNNDetector.LogDiag("[Trigger] Trigger 2 detected.");
-                }
-
-                _prevTrigger1 = t1Now;
-                _prevTrigger2 = t2Now;
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[Trigger] Producer exception: {ex.Message}");
-                MaskRCNNDetector.LogDiag($"[Trigger] Producer error: {ex.Message}");
-            }
-
-            Thread.Sleep(_config.PollIntervalMs);
-        }
-    }
-
-    // ?? Consumer ??????????????????????????????????????????????
-
-    private void ConsumerLoop()
-    {
-        foreach (var trigger in _queue.GetConsumingEnumerable())
-        {
-            if (!_running) break;
-
-            try
-            {
-                ProcessTrigger(trigger);
-            }
-            catch (Exception ex)
-            {
-                MaskRCNNDetector.LogDiag($"[Trigger] Consumer error: {ex.Message}");
-            }
-        }
-    }
-
-    private void ProcessTrigger(TriggerEvent trigger)
-    {
-        int triggerGroup = trigger.Type == TriggerType.Trigger1 ? 1 : 2;
-        string label = $"Trigger {triggerGroup}";
-
-        // Find camera slots assigned to this trigger group
-        var slotsForTrigger = _cameraSlots
-            .Where(c => c.TriggerGroup == triggerGroup && c.DeviceIndex >= 0)
-            .OrderBy(c => c.CaptureDelayMs)
-            .ToArray();
-
-        if (slotsForTrigger.Length == 0)
-        {
-            Debug.WriteLine($"[Trigger] {label}: no cameras assigned.");
-            _onResult(new TriggerResultEvent
-            {
-                Type = trigger.Type,
-                Results = [],
-                Slots = [],
-                BatchMs = 0,
-                ModbusWriteOk = false,
-                ModbusError = $"No cameras on {label}",
-            });
-            return;
-        }
-
-        Debug.WriteLine($"[Trigger] Processing {label} ({slotsForTrigger.Length} cameras) at {DateTime.Now:HH:mm:ss.fff}");
-
-        if (_cameras == null || _inspection == null)
-        {
-            string reason = _cameras == null && _inspection == null ? "cameras AND model null"
-                : _cameras == null ? "cameras null"
-                : "model null";
-            Debug.WriteLine($"[Trigger] {label} � {reason}, skipping inference.");
-            _onResult(new TriggerResultEvent
-            {
-                Type = trigger.Type,
-                Results = [],
-                Slots = [],
-                BatchMs = 0,
-                ModbusWriteOk = false,
-                ModbusError = $"Not ready: {reason}",
-            });
-            return;
-        }
-
-        // On-demand camera start
-        if (!_cameras.IsStreaming)
-        {
-            Debug.WriteLine($"[Trigger] {label} � cameras not streaming, starting now...");
-            try
-            {
-                _cameras.StartStreaming();
-                Thread.Sleep(500);
-                Debug.WriteLine($"[Trigger] {label} � cameras started and warmed up.");
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[Trigger] {label} � camera start failed: {ex.Message}");
-                _onResult(new TriggerResultEvent
-                {
-                    Type = trigger.Type,
-                    Results = [],
-                    Slots = [],
-                    BatchMs = 0,
-                    ModbusWriteOk = false,
-                    ModbusError = $"Camera start failed: {ex.Message}",
-                });
-                return;
-            }
-        }
-
-        // Capture frames with per-camera delays (sorted by delay ascending)
-        var triggerTime = trigger.Timestamp;
-        var frames = new Bitmap?[slotsForTrigger.Length];
-
-        for (int i = 0; i < slotsForTrigger.Length; i++)
-        {
-            var slotCfg = slotsForTrigger[i];
-
-            // Wait until this camera's delay has elapsed since trigger
-            int elapsed = (int)(DateTime.UtcNow - triggerTime).TotalMilliseconds;
-            int remaining = slotCfg.CaptureDelayMs - elapsed;
-            if (remaining > 0)
-                Thread.Sleep(remaining);
-
-            // Grab latest frame with retry
-            const int maxRetries = 10;
-            const int retryDelayMs = 200;
-            for (int attempt = 0; attempt < maxRetries; attempt++)
-            {
-                frames[i] = _cameras.GetLatestFrame(slotCfg.Slot);
-                if (frames[i] != null) break;
-                if (attempt < maxRetries - 1)
-                    Thread.Sleep(retryDelayMs);
-            }
-
-            Debug.WriteLine($"[Trigger] CAM {slotCfg.Slot + 1} (delay {slotCfg.CaptureDelayMs}ms): {(frames[i] != null ? "OK" : "NULL")}");
-        }
-
-        // Run inference on captured frames
-        var resultList = new System.Collections.Generic.List<InspectionResult>();
-        var frameList = new System.Collections.Generic.List<Bitmap>();
-        var slotList = new System.Collections.Generic.List<int>();
-        var sw = Stopwatch.StartNew();
-
-        for (int i = 0; i < slotsForTrigger.Length; i++)
-        {
-            if (frames[i] == null) continue;
-            var slotCfg = slotsForTrigger[i];
-
-            Debug.WriteLine($"[Trigger] CAM {slotCfg.Slot + 1} frame: {frames[i]!.Width}x{frames[i]!.Height} px, detector={slotCfg.Detector}");
-            bool skipGeo = slotCfg.Detector != "MaskRCNN";
-            var result = _inspection.InspectMaskRCNN(frames[i]!, triggerGroup, skipGeo, slot: slotCfg.Slot);
-            resultList.Add(result);
-            frameList.Add(frames[i]!);
-            slotList.Add(slotCfg.Slot);
-
-            Debug.WriteLine($"[Trigger] CAM {slotCfg.Slot + 1} [{slotCfg.Detector}] => {result.Verdict} | " +
-                $"total={result.TotalMs}ms geo={result.GeoMs}ms infer={result.InferenceMs}ms" +
-                (slotCfg.Detector == "MaskRCNN"
-                    ? $" | defect={result.HasDefect} topScore={result.TopScore:F3}"
-                    : $" | anomalyScore={result.AnomalyScore:F3} threshold={result.AnomalyThreshold:F3}") +
-                (result.FailReasons.Count > 0 ? $" | reasons=[{string.Join(", ", result.FailReasons)}]" : "") +
-                (result.ErrorMessage != null ? $" | ERROR: {result.ErrorMessage}" : ""));
-        }
-
-        var results = resultList.ToArray();
-        long batchMs = sw.ElapsedMilliseconds;
-        Debug.WriteLine($"[Trigger] {label} batch complete: {batchMs}ms | verdicts=[{string.Join(", ", results.Select(r => r.Verdict))}]");
-
-        // Dispose frames not used as overlay
-        for (int i = 0; i < frameList.Count; i++)
-        {
-            if (!ReferenceEquals(frameList[i], results[i].OverlayImage))
-                frameList[i].Dispose();
-        }
-
-        // Write rejection output coils based on verdicts
-        var (modbusOk, modbusError, coilsActivated) = WriteRejectionCoils(triggerGroup, results, slotList);
-
-        _onResult(new TriggerResultEvent
-        {
-            Type = trigger.Type,
-            Results = results,
-            Slots = [.. slotList],
-            BatchMs = batchMs,
-            ModbusWriteOk = modbusOk,
-            ModbusError = modbusError,
-            CoilsActivated = coilsActivated,
+            foreach (var w in workers)
+                w?.Join(3000);
+            Debug.WriteLine("[Trigger] All camera workers joined.");
         });
+
+        MaskRCNNDetector.LogDiag("[Trigger] Stopped.");
     }
 
     /// <summary>
-    /// Evaluate verdicts and write the appropriate rejection/rework coils.
-    /// Each coil is turned ON after its configured delay, held for CoilOnDurationMs, then turned OFF.
+    /// Drive the per-group READY handshake coil.
+    ///   READY = 1 → this trigger group is idle and willing to accept the next hardware trigger.
+    ///   READY = 0 → a part is currently being processed for this group.
     /// </summary>
-    private (bool ok, string? error, string? coilsActivated) WriteRejectionCoils(
-        int triggerGroup, InspectionResult[] results, System.Collections.Generic.List<int> slotList)
+    private void SetReady(int triggerGroup, bool ready)
     {
-        var oc = _config.OutputCoils;
-        var activated = new System.Collections.Generic.List<string>();
-        bool allOk = true;
-        string? lastError = null;
+        var channel = triggerGroup == 1 ? OutputChannel.ReadyT1 : OutputChannel.ReadyT2;
 
-        // Build slot?verdict map
-        var verdictBySlot = new System.Collections.Generic.Dictionary<int, string>();
-        for (int i = 0; i < results.Length && i < slotList.Count; i++)
-            verdictBySlot[slotList[i]] = results[i].Verdict;
+        // HTTP: fire-and-forget so a worker is never blocked waiting for the output board.
+        // Modbus: synchronous (ModbusService serialises bus access).
+        if (string.Equals(_config.CommunicationMode, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            _ = Task.Run(() =>
+            {
+                if (!_outputs.Write(channel, ready))
+                    Debug.WriteLine($"[Trigger] Ready_T{triggerGroup}={(ready ? 1 : 0)} HTTP write FAILED: {_outputs.LastError}");
+                else
+                    Debug.WriteLine($"[Trigger] Ready_T{triggerGroup}={(ready ? 1 : 0)} HTTP OK");
+            });
+            return;
+        }
+
+        if (!_outputs.Write(channel, ready))
+            Debug.WriteLine($"[Trigger] Ready_T{triggerGroup}={(ready ? 1 : 0)} write FAILED: {_outputs.LastError}");
+        else
+            Debug.WriteLine($"[Trigger] Ready_T{triggerGroup}={(ready ? 1 : 0)}");
+    }
+
+    // ── Camera workers ─────────────────────────────────────────────────────────────────────────
+
+    private void CameraWorkerLoop(CameraSlotConfig cfg, GroupPipeline group, long lastSeq)
+    {
+        Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1} worker armed (skipGeo={cfg.SkipGeoMeasurement}).");
+        while (_running)
+        {
+            CameraFrame? frame;
+            try
+            {
+                frame = _cameras!.WaitForFrameAfter(cfg.Slot, lastSeq, 500);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1} frame wait failed: {ex.Message}");
+                Thread.Sleep(100);
+                continue;
+            }
+            if (frame == null) continue;
+            if (frame.Sequence > lastSeq + 1)
+                Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1}: {frame.Sequence - lastSeq - 1} frame(s) arrived while busy and were skipped");
+            lastSeq = frame.Sequence;
+
+            try
+            {
+                ProcessFrame(cfg, group, frame);
+            }
+            catch (Exception ex)
+            {
+                MaskRCNNDetector.LogDiag($"[Trigger] CAM {cfg.Slot + 1} worker error: {ex}");
+            }
+        }
+        Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1} worker stopped.");
+    }
+
+    private void ProcessFrame(CameraSlotConfig cfg, GroupPipeline group, CameraFrame frame)
+    {
+        // Copy pixels for the archive before inference touches the bitmap (GDI+ forbids concurrent LockBits).
+        var snapshot = _frameSaver?.Enabled == true ? FrameSaver.Snapshot([frame.Image])[0] : null;
+        var part = group.AddFrame(cfg.Slot, frame, snapshot);
+
+        var sw = Stopwatch.StartNew();
+        InspectionResult result;
+        try
+        {
+            result = _inspection != null
+                ? _inspection.Inspect(frame.Image, group.Id, cfg.SkipGeoMeasurement, cfg.Slot)
+                : Error("Not ready: model not loaded");
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1}: inspection FAILED: {ex}");
+            result = Error($"Inspection failed: {ex.Message}");
+        }
+        long inspectMs = sw.ElapsedMilliseconds;
+
+        // Decide (and possibly fire) the output coil before spending time on overlays.
+        group.OnVerdict(part, cfg.Slot, result, inspectMs);
+
+        try
+        {
+            if (_inspection != null) _inspection.BuildOverlay(result, frame.Image, cfg.Slot);
+            else result.OverlayImage = frame.Image;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1}: overlay failed: {ex.Message}");
+            result.OverlayImage = frame.Image;
+        }
+        if (!ReferenceEquals(result.OverlayImage, frame.Image))
+            frame.Image.Dispose();
+
+        group.OnCompleted(part, cfg.Slot);
+    }
+
+    private static InspectionResult Error(string message) => new()
+    {
+        Verdict = "ERROR",
+        ErrorMessage = message,
+        FailReasons = [message],
+    };
+
+    // ── Output coils ───────────────────────────────────────────────────────────────────────────
+
+    /// <summary>Output to fire for a part.</summary>
+    private sealed record CoilAction(OutputChannel Channel, int DelayMs, string Label, ushort Coil);
+
+    /// <summary>
+    /// Decide the coil for a part from the verdicts known so far, with the same verdict-to-coil rules as before.
+    /// Returns false while the outcome can still change. <paramref name="known"/>(slot) is true once that
+    /// camera's verdict is final or the camera is missing; <paramref name="verdict"/>(slot) is null for a
+    /// missing camera, exactly like an absent result before.
+    /// </summary>
+    private bool TryDecide(int triggerGroup, Func<int, bool> known, Func<int, string?> verdict, out CoilAction? action)
+    {
+        action = null;
+        var oc = _config.OutputCoils;
 
         if (triggerGroup == 1)
         {
-            // Sensor 3001: CAM 1 (slot 0)
-            verdictBySlot.TryGetValue(0, out string? cam1Verdict);
-
-            if (cam1Verdict == "REWORK")
-            {
-                if (ActivateCoil(oc.Cam1_ReworkCoil, oc.Cam1_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
-                    activated.Add($"Cam1_Rework@{oc.Cam1_ReworkCoil}");
-                else { allOk = false; lastError = err; }
-            }
-            else if (cam1Verdict == "REJECT")
-            {
-                if (ActivateCoil(oc.Cam1_RejectCoil, oc.Cam1_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
-                    activated.Add($"Cam1_Reject@{oc.Cam1_RejectCoil}");
-                else { allOk = false; lastError = err; }
-            }
+            if (!known(0)) return false;
+            string? cam1 = verdict(0);
+            if (cam1 == "REWORK") action = new(OutputChannel.Cam1Rework, oc.Cam1_ReworkDelayMs, "Cam1_Rework", oc.Cam1_ReworkCoil);
+            else if (cam1 == "REJECT") action = new(OutputChannel.Cam1Reject, oc.Cam1_RejectDelayMs, "Cam1_Reject", oc.Cam1_RejectCoil);
+            return true;
         }
-        else if (triggerGroup == 2)
+
+        if (triggerGroup == 2)
         {
-            // Sensor 3002: CAM 2 (slot 1, top), CAM 3 (slot 2, side), CAM 4 (slot 3, side)
-            verdictBySlot.TryGetValue(1, out string? cam2Verdict);
-            verdictBySlot.TryGetValue(2, out string? cam3Verdict);
-            verdictBySlot.TryGetValue(3, out string? cam4Verdict);
-
-            bool anyReject = cam2Verdict == "REJECT" || cam3Verdict == "REJECT" || cam4Verdict == "REJECT";
-            bool cam2Rework = cam2Verdict == "REWORK";
-
+            var reject = new CoilAction(OutputChannel.Cam234Reject, oc.Cam234_RejectDelayMs, "Cam234_Reject", oc.Cam234_RejectCoil);
+            var rework = new CoilAction(OutputChannel.Cam2Rework, oc.Cam2_ReworkDelayMs, "Cam2_Rework", oc.Cam2_ReworkCoil);
+            int[] slots = [1, 2, 3];
+            bool allKnown = slots.All(known);
+            bool anyReject = slots.Any(s => known(s) && verdict(s) == "REJECT");
+            bool cam2Known = known(1);
+            bool cam2Rework = cam2Known && verdict(1) == "REWORK";
             bool rejectPriority = !string.Equals(oc.ConflictPriority, "rework", StringComparison.OrdinalIgnoreCase);
 
             if (rejectPriority)
             {
-                // "reject" priority: if any reject, fire reject coil only; rework only if no reject
-                if (anyReject)
-                {
-                    if (ActivateCoil(oc.Cam234_RejectCoil, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
-                        activated.Add($"Cam234_Reject@{oc.Cam234_RejectCoil}");
-                    else { allOk = false; lastError = err; }
-                }
-                else if (cam2Rework)
-                {
-                    if (ActivateCoil(oc.Cam2_ReworkCoil, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
-                        activated.Add($"Cam2_Rework@{oc.Cam2_ReworkCoil}");
-                    else { allOk = false; lastError = err; }
-                }
+                // Any REJECT wins outright; REWORK only once no camera can still reject.
+                if (anyReject) { action = reject; return true; }
+                if (!allKnown) return false;
+                if (cam2Rework) action = rework;
+                return true;
             }
-            else
-            {
-                // "rework" priority: both can fire
-                if (anyReject)
-                {
-                    if (ActivateCoil(oc.Cam234_RejectCoil, oc.Cam234_RejectDelayMs, oc.CoilOnDurationMs, out string? err))
-                        activated.Add($"Cam234_Reject@{oc.Cam234_RejectCoil}");
-                    else { allOk = false; lastError = err; }
-                }
-                if (cam2Rework)
-                {
-                    if (ActivateCoil(oc.Cam2_ReworkCoil, oc.Cam2_ReworkDelayMs, oc.CoilOnDurationMs, out string? err))
-                        activated.Add($"Cam2_Rework@{oc.Cam2_ReworkCoil}");
-                    else { allOk = false; lastError = err; }
-                }
-            }
+
+            // Rework priority: CAM2 REWORK wins outright; REJECT only once CAM2 is known not to be REWORK.
+            if (cam2Rework) { action = rework; return true; }
+            if (cam2Known && anyReject) { action = reject; return true; }
+            return allKnown;
         }
 
-        string? coilsSummary = activated.Count > 0 ? string.Join(", ", activated) : null;
-        bool ok = activated.Count > 0 ? allOk : false;
-        string? error = activated.Count == 0 ? "no coil needed" : lastError;
-
-        Debug.WriteLine($"[Trigger] Coils: group={triggerGroup}, activated=[{coilsSummary ?? "none"}], ok={ok}, err={error}");
-        return (ok, error, coilsSummary);
+        return true; // other groups have no output coils
     }
 
     /// <summary>
-    /// Activate a single coil: wait delay ? turn ON ? wait duration ? turn OFF.
-    /// Runs on the consumer thread (blocking is acceptable here).
+    /// Turn a coil ON once its delay has elapsed since <paramref name="referenceTime"/> (the moment the
+    /// sentinel camera captured the part), hold it for CoilOnDurationMs, then turn it OFF.
+    /// Capture and inference time are consumed out of the delay, not added to it.
     /// </summary>
-    private bool ActivateCoil(ushort coilAddress, int delayMs, int durationMs, out string? error)
+    private bool ActivateCoil(CoilAction a, DateTime referenceTime, out string? err)
     {
+        int durationMs = _config.OutputCoils.CoilOnDurationMs;
         try
         {
-            if (delayMs > 0)
-                Thread.Sleep(delayMs);
+            double elapsedMs = (DateTime.Now - referenceTime).TotalMilliseconds;
+            if (elapsedMs > a.DelayMs)
+                Debug.WriteLine($"[Trigger] {a.Label} DEADLINE MISSED: {elapsedMs:F0}ms since capture > {a.DelayMs}ms delay, firing late");
+            else
+                WaitUntil(referenceTime.AddMilliseconds(a.DelayMs));
 
-            if (!_modbus.WriteSingleCoil(coilAddress, true))
+            double onAtMs = (DateTime.Now - referenceTime).TotalMilliseconds;
+            if (!_outputs.Write(a.Channel, true))
             {
-                error = $"Write ON failed @{coilAddress}: {_modbus.LastError}";
-                Debug.WriteLine($"[Trigger] {error}");
+                err = $"Write ON failed for {a.Label}: {_outputs.LastError}";
+                Debug.WriteLine($"[Trigger] {err}");
                 return false;
             }
-
-            Debug.WriteLine($"[Trigger] Coil {coilAddress} ON (delay={delayMs}ms)");
+            Debug.WriteLine($"[Trigger] {a.Label} ON (target {a.DelayMs}ms, write issued at {onAtMs:F1}ms, acknowledged at {(DateTime.Now - referenceTime).TotalMilliseconds:F1}ms after capture)");
 
             if (durationMs > 0)
                 Thread.Sleep(durationMs);
 
-            if (!_modbus.WriteSingleCoil(coilAddress, false))
+            if (!_outputs.Write(a.Channel, false))
             {
-                error = $"Write OFF failed @{coilAddress}: {_modbus.LastError}";
-                Debug.WriteLine($"[Trigger] {error}");
+                err = $"Write OFF failed for {a.Label}: {_outputs.LastError}";
+                Debug.WriteLine($"[Trigger] {err}");
                 return false;
             }
-
-            Debug.WriteLine($"[Trigger] Coil {coilAddress} OFF (held {durationMs}ms)");
-            error = null;
+            Debug.WriteLine($"[Trigger] {a.Label} OFF (held {durationMs}ms)");
+            err = null;
             return true;
         }
         catch (Exception ex)
         {
-            error = $"Coil {coilAddress} exception: {ex.Message}";
-            Debug.WriteLine($"[Trigger] {error}");
+            err = $"{a.Label} exception: {ex.Message}";
+            Debug.WriteLine($"[Trigger] {err}");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Block until <paramref name="deadline"/>. Thread.Sleep has ~15.6 ms granularity on Windows at the
+    /// default timer resolution, so sleep coarsely and spin the last stretch to land within ~1 ms.
+    /// </summary>
+    private static void WaitUntil(DateTime deadline)
+    {
+        const double spinWindowMs = 20;
+        double remainingMs = (deadline - DateTime.Now).TotalMilliseconds;
+        if (remainingMs > spinWindowMs)
+            Thread.Sleep((int)(remainingMs - spinWindowMs));
+        while (DateTime.Now < deadline)
+            Thread.SpinWait(50);
+    }
+
+    // ── Per-group part assembly ────────────────────────────────────────────────────────────────
+
+    /// <summary>One part = the frames of one trigger group's cameras for a single trigger.</summary>
+    private sealed class Part(long id, DateTime firstArrival)
+    {
+        public long Id { get; } = id;
+        public DateTime FirstArrival { get; } = firstArrival;
+        public Stopwatch Clock { get; } = Stopwatch.StartNew();
+        public Dictionary<int, CameraFrame> Frames { get; } = [];
+        public Dictionary<int, FrameSnapshot?> Snapshots { get; } = [];
+        public Dictionary<int, InspectionResult> Results { get; } = [];
+        public Dictionary<int, (long ArrivedAtMs, long InspectMs, long KnownAtMs)> Timing { get; } = [];
+        public Dictionary<int, DateTime> VerdictAt { get; } = [];
+        public HashSet<int> Completed { get; } = [];
+        public HashSet<int> Missing { get; } = [];
+        public bool WindowClosed { get; set; }
+        public bool Finalized { get; set; }
+        public bool Decided { get; set; }
+        public string DecisionText { get; set; } = "";
+        public Timer? WindowTimer { get; set; }
+    }
+
+    private sealed class GroupPipeline
+    {
+        private readonly TriggerService _owner;
+        private readonly CameraSlotConfig[] _slots;
+        private readonly int _sentinelSlot;
+        private readonly object _lock = new();
+        private Part? _current;
+        private int _openParts;
+        private long _nextId;
+
+        public int Id { get; }
+
+        public GroupPipeline(TriggerService owner, int id, CameraSlotConfig[] slots)
+        {
+            _owner = owner;
+            Id = id;
+            _slots = slots;
+            _sentinelSlot = slots.Min(s => s.Slot); // the camera the coil delays are referenced to (as before)
+        }
+
+        private int WindowMs => Math.Max(50, _owner._config.SetWindowMs);
+
+        /// <summary>Attach a frame to the part it belongs to, opening a new part if needed.</summary>
+        public Part AddFrame(int slot, CameraFrame frame, FrameSnapshot? snapshot)
+        {
+            Part part;
+            Part? completedByClose = null;
+            bool becameBusy = false;
+            lock (_lock)
+            {
+                var cur = _current;
+                bool join = cur != null && !cur.Finalized && !cur.Frames.ContainsKey(slot)
+                            && (frame.ArrivalTime - cur.FirstArrival).TotalMilliseconds <= WindowMs;
+                if (join)
+                {
+                    part = cur!;
+                    part.Missing.Remove(slot); // a busy worker may attach its frame after the window timer fired
+                }
+                else
+                {
+                    if (cur != null && !cur.WindowClosed && CloseWindowLocked(cur))
+                        completedByClose = cur;
+
+                    part = new Part(++_nextId, frame.ArrivalTime);
+                    _current = part;
+                    becameBusy = ++_openParts == 1;
+                    var timerPart = part;
+                    part.WindowTimer = new Timer(_ => OnWindowElapsed(timerPart), null, WindowMs, Timeout.Infinite);
+                    Debug.WriteLine($"[Pipeline-G{Id}] Part #{part.Id} opened by CAM {slot + 1} frame at {frame.ArrivalTime:HH:mm:ss.fff}");
+                }
+
+                part.Frames[slot] = frame;
+                part.Snapshots[slot] = snapshot;
+                part.Timing[slot] = ((long)(frame.ArrivalTime - part.FirstArrival).TotalMilliseconds, 0, 0);
+                if (_slots.All(s => part.Frames.ContainsKey(s.Slot)))
+                    part.WindowClosed = true; // every camera reported: no need to wait for the window
+            }
+
+            if (becameBusy) _owner.SetReady(Id, false);
+            if (completedByClose != null) FinalizePart(completedByClose);
+            return part;
+        }
+
+        public void OnVerdict(Part part, int slot, InspectionResult result, long inspectMs)
+        {
+            lock (_lock)
+            {
+                part.Results[slot] = result;
+                var t = part.Timing[slot];
+                part.Timing[slot] = (t.ArrivedAtMs, inspectMs, part.Clock.ElapsedMilliseconds);
+                part.VerdictAt[slot] = DateTime.Now;
+                TryDecideLocked(part, force: false);
+            }
+        }
+
+        public void OnCompleted(Part part, int slot)
+        {
+            bool complete;
+            lock (_lock)
+            {
+                part.Completed.Add(slot);
+                complete = IsCompleteLocked(part);
+                if (complete) part.Finalized = true;
+            }
+            if (complete) FinalizePart(part);
+        }
+
+        private void OnWindowElapsed(Part part)
+        {
+            bool complete;
+            lock (_lock)
+            {
+                if (part.Finalized || part.WindowClosed) return;
+                complete = CloseWindowLocked(part);
+            }
+            if (complete) FinalizePart(part);
+        }
+
+        /// <summary>Mark cameras that sent nothing as missing. Returns true if the part is now complete.</summary>
+        private bool CloseWindowLocked(Part part)
+        {
+            part.WindowClosed = true;
+            foreach (var s in _slots)
+            {
+                if (!part.Frames.ContainsKey(s.Slot) && part.Missing.Add(s.Slot))
+                    Debug.WriteLine($"[Pipeline-G{Id}] Part #{part.Id}: CAM {s.Slot + 1} sent no frame within {WindowMs} ms — treated as missing");
+            }
+            TryDecideLocked(part, force: false);
+            bool complete = IsCompleteLocked(part);
+            if (complete) part.Finalized = true;
+            return complete;
+        }
+
+        private static bool IsCompleteLocked(Part part) =>
+            !part.Finalized && part.WindowClosed && part.Frames.Keys.All(part.Completed.Contains);
+
+        private void TryDecideLocked(Part part, bool force)
+        {
+            if (part.Decided) return;
+
+            bool Known(int slot) =>
+                part.Results.ContainsKey(slot) || part.Missing.Contains(slot) || _slots.All(s => s.Slot != slot);
+            string? Verdict(int slot) => part.Results.TryGetValue(slot, out var r) ? r.Verdict : null;
+
+            if (!_owner.TryDecide(Id, Known, Verdict, out var action) && !force)
+                return;
+
+            DateTime? reference = ReferenceTime(part);
+            if (action != null && reference == null && !force && !part.WindowClosed)
+                return; // need a time base for the coil delay: wait for the sentinel frame (or the window)
+            DateTime refTime = reference ?? part.FirstArrival;
+
+            part.Decided = true;
+            long decidedAtMs = part.Clock.ElapsedMilliseconds;
+            part.DecisionText = action == null
+                ? $"no coil (decided {decidedAtMs} ms after first frame)"
+                : $"{action.Label} decided {decidedAtMs} ms after first frame, {(DateTime.Now - refTime).TotalMilliseconds:F0} ms after capture (coil delay {action.DelayMs} ms)";
+            Debug.WriteLine($"[Pipeline-G{Id}] Part #{part.Id}: {part.DecisionText}");
+
+            try { _owner.CoilDecided?.Invoke(new CoilDecision(Id, action?.Label, DateTime.Now, refTime, part.FirstArrival)); }
+            catch { }
+
+            if (action != null)
+            {
+                long partId = part.Id;
+                _ = Task.Run(() =>
+                {
+                    bool ok = _owner.ActivateCoil(action, refTime, out string? err);
+                    Debug.WriteLine($"[Pipeline-G{Id}] Part #{partId}: {action.Label}@{action.Coil} {(ok ? "done" : "FAILED: " + err)}");
+                });
+            }
+        }
+
+        /// <summary>
+        /// Time the coil delays are measured from: the sentinel (lowest-slot) camera's capture time, as before.
+        /// If that frame is not in yet, it is derived from another camera's capture time and the configured
+        /// trigger delays (all cameras see the same trigger edge).
+        /// </summary>
+        private DateTime? ReferenceTime(Part part)
+        {
+            if (part.Frames.TryGetValue(_sentinelSlot, out var s))
+                return s.CaptureTime ?? s.ArrivalTime;
+
+            double sentinelDelayMs = _slots.First(c => c.Slot == _sentinelSlot).TriggerDelayUs / 1000.0;
+            foreach (var (slot, f) in part.Frames)
+            {
+                if (f.CaptureTime is DateTime ct)
+                {
+                    double delayMs = _slots.First(c => c.Slot == slot).TriggerDelayUs / 1000.0;
+                    return ct.AddMilliseconds(sentinelDelayMs - delayMs);
+                }
+            }
+            return null;
+        }
+
+        private void FinalizePart(Part part)
+        {
+            part.WindowTimer?.Dispose();
+            lock (_lock) { TryDecideLocked(part, force: true); }
+
+            var present = part.Results.Keys.Where(part.Frames.ContainsKey).OrderBy(s => s).ToArray();
+            var results = present.Select(s => part.Results[s]).ToArray();
+            long batchMs = part.Clock.ElapsedMilliseconds;
+
+            // End-to-end time: the earliest camera CAPTURE of the part (the part is under that camera; from the
+            // camera's own timestamp via CameraClockSync) to the moment the last verdict was known. Null when the
+            // camera clocks could not be synced.
+            DateTime? lastVerdict = part.VerdictAt.Count > 0 ? part.VerdictAt.Values.Max() : null;
+            var captured = present.Where(s => part.Frames[s].CaptureTime != null)
+                .Select(s => (Slot: s, At: part.Frames[s].CaptureTime!.Value)).OrderBy(c => c.At).ToList();
+            double? captureToVerdictMs = lastVerdict != null && captured.Count > 0
+                ? (lastVerdict.Value - captured[0].At).TotalMilliseconds : null;
+            double? firstArrivalToVerdictMs = lastVerdict != null
+                ? (lastVerdict.Value - part.FirstArrival).TotalMilliseconds : null;
+
+            var timing = string.Join(", ", present.Select(s =>
+            {
+                var t = part.Timing[s];
+                var r = part.Results[s];
+                var f = part.Frames[s];
+                string capture = f.CaptureTime is DateTime ct && captured.Count > 0
+                    ? $"captured +{(ct - captured[0].At).TotalMilliseconds:F0}ms, transfer {(f.ArrivalTime - ct).TotalMilliseconds:F0}ms, "
+                    : "";
+                return $"CAM{s + 1} {capture}arrived +{t.ArrivedAtMs}ms {r.Verdict} (inspect {t.InspectMs}ms: geo {r.GeoMs} / maskrcnn {r.InferenceMs}, verdict at {t.KnownAtMs}ms)";
+            }));
+            string endToEnd = captureToVerdictMs is double c2v
+                ? $"part under first camera (CAM{captured[0].Slot + 1} capture) -> final verdict {c2v:F0} ms" +
+                  (captured.Count < present.Length ? $" [capture time missing for {present.Length - captured.Count} camera(s)]" : "")
+                : "capture -> verdict: n/a (camera clocks not synced)";
+            Debug.WriteLine($"[Pipeline-G{Id}] Part #{part.Id}: {endToEnd} | first frame arrival -> final verdict {firstArrivalToVerdictMs:F0} ms | {part.DecisionText} | {timing}" +
+                            (part.Missing.Count > 0 ? $" | missing: {string.Join(",", part.Missing.Select(m => $"CAM{m + 1}"))}" : ""));
+
+            if (_owner._frameSaver != null)
+            {
+                var snaps = present.Select(s => part.Snapshots.GetValueOrDefault(s)).ToArray();
+                if (snaps.Any(x => x != null))
+                {
+                    DateTime stamp = part.Frames.TryGetValue(_sentinelSlot, out var sf) ? sf.ArrivalTime : part.FirstArrival;
+                    _owner._frameSaver.Enqueue(snaps, stamp, Id, present);
+                }
+            }
+
+            try
+            {
+                _owner._onResult(new TriggerResultEvent
+                {
+                    Type = Id == 1 ? TriggerType.Trigger1 : TriggerType.Trigger2,
+                    Results = results,
+                    Slots = present,
+                    BatchMs = batchMs,
+                    CaptureToVerdictMs = captureToVerdictMs,
+                    FirstArrivalToVerdictMs = firstArrivalToVerdictMs,
+                    ModbusWriteOk = true,
+                    ModbusError = null,
+                    CoilsActivated = null,
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[Pipeline-G{Id}] result callback failed: {ex.Message}");
+            }
+
+            bool idle;
+            lock (_lock) { idle = --_openParts == 0; }
+            if (idle && _owner._running) _owner.SetReady(Id, true);
         }
     }
 
     public void Dispose()
     {
         Stop();
-
-        try { _queue.Dispose(); } catch { }
-
-        if (_ownsModbus)
-        {
-            _modbus.Dispose();
-            Debug.WriteLine("[Trigger] Owned ModbusService disposed.");
-        }
     }
 }
