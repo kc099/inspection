@@ -47,14 +47,20 @@ public static class OringMeasurement
     /// </summary>
     public static GeometricResult? Measure(Bitmap image, int bgValue = DefaultBgValue, int threshold = DefaultThreshold)
     {
-        using var src = BitmapToMat(image);
-        using var gray = new Mat();
-        Cv2.CvtColor(src, gray, ColorConversionCodes.BGR2GRAY);
+        using var src = ImagePrep.ToMat(image);
+        return Measure(src, bgValue, threshold);
+    }
+
+    /// <summary>As <see cref="Measure(Bitmap, int, int)"/>, on a grey or BGR frame Mat.</summary>
+    public static GeometricResult? Measure(Mat src, int bgValue = DefaultBgValue, int threshold = DefaultThreshold)
+    {
+        var gray = ImagePrep.ToGray(src, out bool ownsGray);
+        using var grayOwner = ownsGray ? gray : null;
 
         using var mask = BuildMask(gray, bgValue, threshold);
 
 
-        // find_contours with RETR_CCOMP — gives 2-level hierarchy
+        // find_contours with RETR_CCOMP â€” gives 2-level hierarchy
         Cv2.FindContours(mask, out OpenCvSharp.Point[][] contours, out HierarchyIndex[] hierarchy,
             RetrievalModes.CComp, ContourApproximationModes.ApproxNone);
 
@@ -125,22 +131,42 @@ public static class OringMeasurement
             InnerCenter = new PointF((float)ix, (float)iy),
             OuterContour = outer,
             InnerContour = inner,
+            MinWall = ComputeMinWall(outer, inner),
         };
     }
 
     /// <summary>
-    /// Returns true if any point of the contour lies within <paramref name="margin"/> pixels
-    /// of any image edge - indicating the O-ring is clipped by the frame boundary.
-    /// A clipped contour produces unreliable geometry metrics; the caller should reject immediately.
+    /// Minimum wall thickness (px): the shortest distance between the hole outline and the outer outline.
+    /// Both outlines are polygons, so the minimum is reached at a vertex of one of them: distance from every hole
+    /// vertex to the outer polygon and from every outer vertex to the hole polygon. A hole outline that is not
+    /// inside the outer one (broken / failed contour) gives 0.
     /// </summary>
-    public static bool IsContourClipped(OpenCvSharp.Point[] contour, int imgW, int imgH, int margin = 8)
+    public static double? ComputeMinWall(OpenCvSharp.Point[]? outer, OpenCvSharp.Point[]? inner)
     {
+        if (outer == null || inner == null || outer.Length < 3 || inner.Length < 3) return null;
+        double min = double.MaxValue;
+        foreach (var p in inner)
+            min = Math.Min(min, Cv2.PointPolygonTest(outer, new Point2f(p.X, p.Y), true));   // > 0: inside the outer outline
+        foreach (var p in outer)
+            min = Math.Min(min, -Cv2.PointPolygonTest(inner, new Point2f(p.X, p.Y), true));  // > 0: outside the hole
+        return Math.Max(0.0, min);
+    }
+
+    /// <summary>
+    /// Returns true if any point of the contour lies within <paramref name="margin"/> pixels of the top / left
+    /// image edge or within <paramref name="farMargin"/> (default: the same) of the bottom / right edge -
+    /// indicating the O-ring is clipped by the frame boundary.
+    /// A clipped contour produces unreliable geometry metrics, so they must not be evaluated.
+    /// </summary>
+    public static bool IsContourClipped(OpenCvSharp.Point[] contour, int imgW, int imgH, int margin = 8, int? farMargin = null)
+    {
+        int far = farMargin ?? margin;
         foreach (var p in contour)
         {
             if (p.X <= margin || p.Y <= margin ||
-                p.X >= imgW - margin || p.Y >= imgH - margin)
+                p.X >= imgW - far || p.Y >= imgH - far)
             {
-                Debug.WriteLine($"[IsContourClipped] Clip at ({p.X},{p.Y}), image={imgW}x{imgH}, margin={margin}");
+                Debug.WriteLine($"[IsContourClipped] Clip at ({p.X},{p.Y}), image={imgW}x{imgH}, margin={margin}/{far}");
                 return true;
             }
         }
@@ -213,6 +239,7 @@ public static class OringMeasurement
             InnerCenter = new PointF(innerCenter.X, innerCenter.Y),
             OuterContour = outerD.Contour,
             InnerContour = innerD.Contour,
+            MinWall = ComputeMinWall(outerD.Contour, innerD.Contour),
         };
     }
 
@@ -253,7 +280,7 @@ public static class OringMeasurement
     }
 
     /// <summary>
-    /// Build binary mask — exact port of build_mask() from inspection_gui.py.
+    /// Build binary mask â€” exact port of build_mask() from inspection_gui.py.
     /// </summary>
     private static Mat BuildMask(Mat gray, int bgValue, int threshold)
     {
@@ -460,7 +487,7 @@ public static class OringMeasurement
         double det = c1 * c3 - c2 * c2;
         if (Math.Abs(det) < 1e-12)
         {
-            // Degenerate — fallback to min enclosing circle
+            // Degenerate â€” fallback to min enclosing circle
             Cv2.MinEnclosingCircle(contour, out var cc, out float rr);
             return (cc.X, cc.Y, rr);
         }
@@ -550,40 +577,10 @@ public static class OringMeasurement
 
     public static Mat BitmapToMat(Bitmap bmp)
     {
-        Bitmap source = bmp;
-        Bitmap? converted = null;
-        if (bmp.PixelFormat != PixelFormat.Format24bppRgb)
-        {
-            converted = new Bitmap(bmp.Width, bmp.Height, PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(converted);
-            g.DrawImage(bmp, 0, 0, bmp.Width, bmp.Height);
-            source = converted;
-        }
-
-        var mat = new Mat(source.Height, source.Width, MatType.CV_8UC3);
-        var rect = new Rectangle(0, 0, source.Width, source.Height);
-        var bmpData = source.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-        try
-        {
-            int srcStride = bmpData.Stride;
-            int dstStride = (int)mat.Step();
-            int rowBytes = source.Width * 3;
-            byte[] src = new byte[srcStride * source.Height];
-            Marshal.Copy(bmpData.Scan0, src, 0, src.Length);
-
-            byte[] dst = new byte[dstStride * source.Height];
-            for (int y = 0; y < source.Height; y++)
-                Buffer.BlockCopy(src, y * srcStride, dst, y * dstStride, rowBytes);
-
-            Marshal.Copy(dst, 0, mat.Data, dst.Length);
-        }
-        finally
-        {
-            source.UnlockBits(bmpData);
-            converted?.Dispose();
-        }
-
-        return mat;
+        // One memcpy (8bpp grey / 24bpp / 32bpp camera frames) instead of a GDI+ redraw into 24bpp.
+        var native = ImagePrep.ToMat(bmp);
+        if (native.Channels() == 3) return native;
+        using (native) return ImagePrep.ToBgr(native);
     }
 
     #endregion

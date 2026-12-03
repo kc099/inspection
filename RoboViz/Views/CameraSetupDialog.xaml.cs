@@ -15,6 +15,7 @@ public partial class CameraSetupDialog : Window
     private readonly TextBox[] _delays;
     private readonly ushort _coilAddr1;
     private readonly ushort _coilAddr2;
+    private readonly CameraSlotConfig[]? _savedConfigs;
 
     /// <summary>Result configs — populated on Start click, null if cancelled.</summary>
     public CameraSlotConfig[]? ResultConfigs { get; private set; }
@@ -23,6 +24,7 @@ public partial class CameraSetupDialog : Window
     {
         InitializeComponent();
         _cameraDescriptions = cameraDescriptions;
+        _savedConfigs = savedConfigs;
 
         _combos = [CmbCam0, CmbCam1, CmbCam2, CmbCam3];
         _trig1  = [Trig1_0, Trig1_1, Trig1_2, Trig1_3];
@@ -121,6 +123,9 @@ public partial class CameraSetupDialog : Window
                 // CAM 3/4 (slots 2/3) are side-view cameras with no visible hole — resize only,
                 // no geometric measurement. CAM 1/2 run their respective geo pipelines.
                 SkipGeoMeasurement = (s >= 2),
+                // The dialog has no UI for camera image settings: carry them over from the
+                // saved config so clicking Start does not wipe them from camera_slots.json.
+                CameraSettings = _savedConfigs?.FirstOrDefault(c => c.Slot == s)?.CameraSettings,
             };
         }
         return configs;

@@ -2,11 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
@@ -43,8 +40,12 @@ public readonly record struct YoloContourDetection(
 }
 
 /// <summary>
-/// CPU-only YOLO11n-seg ONNX inference for the CAM2 contour pipeline.
+/// YOLO11n-seg ONNX inference for the CAM2 contour pipeline.
 /// Uses the segmentation mask branch to reconstruct usable contours.
+///
+/// Deliberately runs on the CPU: measured on the target pipeline, the CUDA provider takes ~42 ms when the GPU is
+/// idle and ~200 ms while the CAM3/CAM4 Mask R-CNN inferences occupy it, whereas the CPU session takes ~30-36 ms
+/// and runs truly in parallel with the GPU work.
 /// </summary>
 public class YoloContourDetector : IDisposable
 {
@@ -65,6 +66,14 @@ public class YoloContourDetector : IDisposable
 
     public bool IsLoaded => _session != null;
 
+    /// <summary>
+    /// Size in raw pixels of one mask cell. Contours are traced on the ProtoW x ProtoH mask grid and scaled by
+    /// cell index, so a mask that reaches the last row / column ends one cell short of the bottom / right frame
+    /// edge (y = 127 * 16 = 2032 on a 2048-high frame) - an edge check must allow for that.
+    /// </summary>
+    public static int CellSize(int rawW, int rawH) =>
+        (int)Math.Ceiling(Math.Max((double)rawW / ProtoW, (double)rawH / ProtoH));
+
     private sealed class Candidate
     {
         public required YoloDetection Detection { get; init; }
@@ -82,13 +91,28 @@ public class YoloContourDetector : IDisposable
         var options = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-            IntraOpNumThreads = 4,
+            // 4 -> up to 8 threads: 35 ms -> 28 ms per inference on a 20-thread CPU.
+            IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 8),
             InterOpNumThreads = 2,
         };
+        // Don't busy-spin idle threads: this session runs while the GPU sessions need CPU to launch kernels.
+        options.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+        options.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
 
         progress?.Report("Loading YOLO contour model (CPU)...");
         _session = new InferenceSession(modelPath, options);
         _inputName = _session.InputMetadata.Keys.First();
+
+        // Warm-up: the first Run() pays for memory-arena and kernel set-up (would otherwise hit the first part).
+        try
+        {
+            var warm = new DenseTensor<float>(new float[3 * InputH * InputW], [1, 3, InputH, InputW]);
+            using var _ = _session.Run([NamedOnnxValue.CreateFromTensor(_inputName, warm)]);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[YOLO-Contour] Warm-up failed: {ex.Message}");
+        }
 
         var inMeta = _session.InputMetadata[_inputName];
         var outNames = string.Join(", ", _session.OutputMetadata.Keys);
@@ -114,16 +138,12 @@ public class YoloContourDetector : IDisposable
         if (_session == null || _inputName == null)
             return [];
 
-        using var resized = new Bitmap(InputW, InputH, PixelFormat.Format24bppRgb);
-        using (var g = Graphics.FromImage(resized))
-        {
-            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.DrawImage(rawImage, 0, 0, InputW, InputH);
-        }
-
+        // Same GDI+ HighQualityBilinear resize as always (an OpenCV resize shifted measurements by up to 7 px),
+        // drawn straight from the native frame - identical bytes, no 32bpp conversion.
         var input = new float[3 * InputH * InputW];
-        FillInputBuffer(resized, input);
+        using (var resized = ImagePrep.ResizeGdiBilinear(rawImage, InputW, InputH))
+            ImagePrep.FillPlanarRgb(resized, input);
+        int rawW = rawImage.Width, rawH = rawImage.Height;
 
         var tensor = new DenseTensor<float>(input, [1, 3, InputH, InputW]);
         var inputs = new List<NamedOnnxValue>
@@ -153,8 +173,8 @@ public class YoloContourDetector : IDisposable
         var detSpan = detDense.Buffer.Span;
         var protoSpan = protoDense.Buffer.Span;
 
-        float sx = (float)rawImage.Width / InputW;
-        float sy = (float)rawImage.Height / InputH;
+        float sx = (float)rawW / InputW;
+        float sy = (float)rawH / InputH;
 
         var candidates = new List<Candidate>(16);
         for (int i = 0; i < NumDet; i++)
@@ -197,7 +217,7 @@ public class YoloContourDetector : IDisposable
         var contourDetections = new List<YoloContourDetection>(kept.Count);
         foreach (var cand in kept)
         {
-            var contour = BuildContourFromMask(cand, protoSpan, rawImage.Width, rawImage.Height);
+            var contour = BuildContourFromMask(cand, protoSpan, rawW, rawH);
             if (contour.Length == 0) continue;
 
             contourDetections.Add(new YoloContourDetection(
@@ -234,8 +254,23 @@ public class YoloContourDetector : IDisposable
             }
         }
 
+        // Closing fills small gaps. OpenCV's erosion counts pixels outside the image as set, so on its own it grew a
+        // mask that ends one cell inside the frame into the outermost row / column: a ring ~2 cells (~32 px) from
+        // the top edge then looked cut by the frame and was rejected. The outermost rows / columns keep their
+        // unclosed values, so only a mask that really reaches the frame touches it.
         using var kernel = Cv2.GetStructuringElement(MorphShapes.Ellipse, new OpenCvSharp.Size(3, 3));
+        using var unclosed = mask.Clone();
         Cv2.MorphologyEx(mask, mask, MorphTypes.Close, kernel, iterations: 1);
+        for (int x = 0; x < ProtoW; x++)
+        {
+            mask.Set(0, x, unclosed.At<byte>(0, x));
+            mask.Set(ProtoH - 1, x, unclosed.At<byte>(ProtoH - 1, x));
+        }
+        for (int y = 0; y < ProtoH; y++)
+        {
+            mask.Set(y, 0, unclosed.At<byte>(y, 0));
+            mask.Set(y, ProtoW - 1, unclosed.At<byte>(y, ProtoW - 1));
+        }
 
         Cv2.FindContours(mask, out OpenCvSharp.Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
         if (contours.Length == 0) return [];
@@ -253,40 +288,6 @@ public class YoloContourDetector : IDisposable
             scaled[i] = new OpenCvSharp.Point(x, y);
         }
         return scaled;
-    }
-
-    private static void FillInputBuffer(Bitmap image, float[] buffer)
-    {
-        int w = image.Width, h = image.Height;
-        var rect = new Rectangle(0, 0, w, h);
-        var bmpData = image.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-        try
-        {
-            int stride = bmpData.Stride;
-            byte[] pixels = new byte[stride * h];
-            Marshal.Copy(bmpData.Scan0, pixels, 0, pixels.Length);
-
-            int planeR = 0;
-            int planeG = h * w;
-            int planeB = 2 * h * w;
-
-            for (int y = 0; y < h; y++)
-            {
-                int srcRow = y * stride;
-                int dstRow = y * w;
-                for (int x = 0; x < w; x++)
-                {
-                    int px = srcRow + x * 3;
-                    buffer[planeR + dstRow + x] = pixels[px + 2] / 255f;
-                    buffer[planeG + dstRow + x] = pixels[px + 1] / 255f;
-                    buffer[planeB + dstRow + x] = pixels[px] / 255f;
-                }
-            }
-        }
-        finally
-        {
-            image.UnlockBits(bmpData);
-        }
     }
 
     private static List<Candidate> ApplyNms(List<Candidate> dets, float iouThr)

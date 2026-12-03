@@ -99,7 +99,24 @@ dotnet build
 dotnet run
 ```
 
-Or open `RoboViz.sln` in Visual Studio 2022 17.14+ and press F5.
+Or open `RoboViz.slnx` in Visual Studio 2022 17.14+ and press F5.
+
+### Updating a PC (line PC)
+
+The models (`RoboViz/Assets/*.onnx`) are stored with Git LFS. `git lfs version` must print a version (Git for Windows
+includes it); without Git LFS the .onnx files arrive as small text files and the model does not load.
+
+```bat
+git checkout main
+git pull
+dotnet build RoboViz\RoboViz.csproj -c Release
+```
+
+If `git pull` refuses because of local changes, copy the files it names somewhere safe, then
+`git fetch origin` and `git reset --hard origin/main` (this discards local edits to files that are in git).
+
+`trigger_config.json`, `camera_slots.json` and `ui_state.json` are read from `RoboViz/Assets` next to `RoboViz.slnx`,
+not from `bin` (`docs/fix-log.md`, 2026-12-03). `camera_slots.json` and `ui_state.json` belong to each PC and are not in git.
 
 ## Project Files
 

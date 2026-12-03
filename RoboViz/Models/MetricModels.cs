@@ -1,8 +1,9 @@
 namespace RoboViz;
 
 /// <summary>
-/// 6 geometric metrics used for rework/reject evaluation.
-/// Matches METRIC_DEFS from inspection_gui.py.
+/// Geometric metrics used for rework/reject evaluation (the 6 of inspection_gui.py plus min_wall).
+/// OverridesRework: a fail of this metric makes the part REJECT even when rework metrics also fail
+/// (missing material cannot be reworked).
 /// </summary>
 public record MetricDef(
     string Key,
@@ -10,7 +11,8 @@ public record MetricDef(
     string Unit,
     string ThreshType,   // "range", "min", "max"
     int Decimals,
-    string VerdictCategory // "rework" or "reject"
+    string VerdictCategory, // "rework" or "reject"
+    bool OverridesRework = false
 );
 
 public record MetricThreshold(double Lo, double Hi);

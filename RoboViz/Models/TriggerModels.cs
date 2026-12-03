@@ -32,6 +32,14 @@ public class TriggerConfig
     public int PollIntervalMs { get; set; } = 200;
 
     /// <summary>
+    /// Hardware-trigger pipeline: frames from the cameras of one trigger group that arrive within this many
+    /// milliseconds of the group's first frame belong to the same part. Must exceed the arrival spread of one
+    /// part (factory log: up to ~115 ms between CAM4 and CAM2) and be shorter than the gap between parts
+    /// (factory log: at least ~890 ms). A camera that delivers nothing within the window is treated as missing.
+    /// </summary>
+    public int SetWindowMs { get; set; } = 500;
+
+    /// <summary>
     /// Output communication backend. Supported values: "modbus" and "http".
     /// </summary>
     public string CommunicationMode { get; set; } = "modbus";
@@ -42,6 +50,14 @@ public class TriggerConfig
     /// "yolo"   = same YOLO11n-seg contour model used by CAM 2.
     /// </summary>
     public string Cam1GeoMethod { get; set; } = "opencv";
+
+    /// <summary>
+    /// Mask R-CNN: a detection (score >= 0.5) counts as a defect only when its mask has at least this many
+    /// pixels (mask value > 0.5) on the 512x384 model input. Smaller patches are ignored and drawn dimmed in
+    /// the overlay. 0 = off (every detection counts). Starting value; can be changed in the UI while running.
+    /// One model-input pixel is ~5.3 x 5.3 raw pixels on CAM1/CAM2 (letterboxed) and 4 x 4 on CAM3/CAM4.
+    /// </summary>
+    public int MinDefectAreaPx { get; set; } = 0;
 
     /// <summary>
     /// HTTP endpoints for each logical output channel.
@@ -82,8 +98,9 @@ public class TriggerConfig
     public ushort GetTriggerCoil(TriggerType type) =>
         type == TriggerType.Trigger1 ? TriggerCoil_Cam13 : TriggerCoil_Cam24;
 
-    private static readonly string DefaultPath =
-        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "trigger_config.json");
+    /// <summary>trigger_config.json in the settings folder: &lt;solution folder&gt;\RoboViz\Assets when running from the
+    /// source tree, shared by Debug, Release and RoboViz.Bench (see <see cref="ConfigPaths"/>).</summary>
+    public static string DefaultPath => ConfigPaths.Get("trigger_config.json");
 
     public static TriggerConfig Load(string? path = null)
     {
@@ -92,7 +109,7 @@ public class TriggerConfig
 
         if (!File.Exists(path))
         {
-            MaskRCNNDetector.LogDiag($"[TriggerConfig] File NOT FOUND at: {path} — using class defaults.");
+            MaskRCNNDetector.LogDiag($"[TriggerConfig] File NOT FOUND at: {path} â€” using class defaults.");
             var cfg = new TriggerConfig();
             MaskRCNNDetector.LogDiag($"[TriggerConfig] Defaults: {cfg.ComPort} @ {cfg.BaudRate}, slave {cfg.SlaveId}");
             return cfg;
@@ -166,9 +183,10 @@ public class OutputCoilConfig
 
     /// <summary>
     /// Conflict resolution when CAM 2 gives REWORK but CAM 3/4 gives REJECT.
-    /// "reject" (default): only reject coil fires. "rework": both fire.
+    /// "rework" (default): the part is REWORK - only the rework coil fires (Mask R-CNN on CAM 3/4 never says
+    /// REWORK, so CAM 2's geometry verdict must decide). "reject": only the reject coil fires.
     /// </summary>
-    public string ConflictPriority { get; set; } = "reject";
+    public string ConflictPriority { get; set; } = "rework";
 
     // ?? Per-trigger READY handshake coils ??????????????????????????????????
     // Latched (not pulsed): set to 0 at the start of ProcessTrigger for that
@@ -192,10 +210,16 @@ public class OutputCoilConfig
 public enum TriggerType { Trigger1, Trigger2 }
 
 /// <summary>
-/// A trigger event produced by the active trigger source.
-/// In the current hardware-trigger pipeline it is queued by a sentinel camera waiter thread.
+/// Raised by <see cref="TriggerService"/> the moment the output decision for a part is known
+/// (possibly before every camera has finished).
 /// </summary>
-public readonly record struct TriggerEvent(TriggerType Type, DateTime Timestamp);
+/// <param name="TriggerGroup">Trigger group of the part.</param>
+/// <param name="Coil">Coil to fire (e.g. "Cam234_Reject"), or null when no coil is needed.</param>
+/// <param name="DecidedAt">PC clock when the decision was made.</param>
+/// <param name="ReferenceTime">Moment the coil delay is measured from (sentinel camera capture time).</param>
+/// <param name="FirstFrameArrival">PC clock when the first frame of the part arrived.</param>
+public readonly record struct CoilDecision(
+    int TriggerGroup, string? Coil, DateTime DecidedAt, DateTime ReferenceTime, DateTime FirstFrameArrival);
 
 /// <summary>
 /// Status of a single poll cycle from the producer thread.
@@ -223,6 +247,11 @@ public class TriggerResultEvent
     /// <summary>Camera slot indices corresponding to each result.</summary>
     public required int[] Slots { get; init; }
     public required long BatchMs { get; init; }
+    /// <summary>Earliest camera capture of the part (part under the camera) -> last verdict known, in ms.
+    /// Null if the camera clocks are not synced.</summary>
+    public double? CaptureToVerdictMs { get; init; }
+    /// <summary>First frame of the part received by the PC -> last verdict known, in ms.</summary>
+    public double? FirstArrivalToVerdictMs { get; init; }
     public bool ModbusWriteOk { get; init; }
     public string? ModbusError { get; init; }
     /// <summary>Which output coils were activated (e.g. "Cam1_Rework@3010").</summary>

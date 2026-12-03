@@ -282,6 +282,29 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Defect filter: minimum Mask R-CNN mask area -->
+                    <Border Background="#FF1C1C24" CornerRadius="8"
+                            BorderBrush="#FF2A2A34" BorderThickness="1" Padding="10,8"
+                            Margin="0,0,0,16">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="DEFECT FILTER" FontFamily="{StaticResource Montserrat}"
+                                       FontSize="11" FontWeight="Bold" Foreground="#FF6E6E76"
+                                       VerticalAlignment="Center" Margin="0,0,14,0"/>
+                            <TextBlock Text="Min mask area" FontFamily="{StaticResource Montserrat}"
+                                       Foreground="#FF42A5F5" FontSize="12"
+                                       VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox x:Name="TxtMinDefectArea" Text="0" Width="70"
+                                     KeyDown="TxtMinDefectArea_KeyDown" LostFocus="TxtMinDefectArea_LostFocus"
+                                     ToolTip="A Mask R-CNN detection (score &gt;= 0.5) counts as a defect only when its mask covers at least this many pixels of the 512x384 model image. Smaller patches are ignored and drawn dim yellow in the overlay. 0 = off. Press Enter, then Analyze. Not saved: put the value in trigger_config.json (MinDefectAreaPx)."
+                                     FontFamily="{StaticResource ShareTechMono}" FontSize="12"
+                                     Background="#FF252530" Foreground="#FFC8C8CD"
+                                     BorderBrush="#FF353540" Padding="4,2"/>
+                            <TextBlock Text="px of 512x384  (0 = off, Enter to apply)" FontFamily="{StaticResource Montserrat}"
+                                       Foreground="#FF6E6E76" FontSize="11"
+                                       VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Camera Configuration Summary -->
                     <Border Background="#FF1C1C24" CornerRadius="8"
                             BorderBrush="#FF2A2A34" BorderThickness="1" Padding="10,8"

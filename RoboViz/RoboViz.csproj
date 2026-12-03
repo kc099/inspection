@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,6 +27,9 @@
 
   <ItemGroup>
     <None Update="Assets\maskrcnn_oring.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Assets\maskrcnn_oring_combined_op15.onnx">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Assets\maskrcnn_oring_combined.onnx">
@@ -67,9 +71,8 @@
     <None Update="Assets\model2_tuned_thresholds.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Update="Assets\trigger_config.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+    <!-- trigger_config.json is not copied to bin: RoboViz reads it, camera_slots.json and ui_state.json from this
+         Assets folder, found from RoboViz.slnx (Models/ConfigPaths.cs), so Debug and Release use the same files. -->
     <None Update="Assets\background.bmp">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -82,5 +85,21 @@
     <Resource Include="Assets\model1.png" />
     <Resource Include="Assets\model2.png" />
   </ItemGroup>
+
+  <!--
+    Builds before 2026-12-03 copied trigger_config.json to bin\...\Assets. It is no longer a build output, so the next
+    build's IncrementalClean would delete that copy, also when it was edited by hand on the line. Keep it instead:
+    RoboViz takes it over into this Assets folder at the next start if it is newer (Models/ConfigPaths.cs).
+  -->
+  <Target Name="SaveOldBinTriggerConfig" BeforeTargets="IncrementalClean"
+          Condition="Exists('$(OutDir)Assets\trigger_config.json')">
+    <Copy SourceFiles="$(OutDir)Assets\trigger_config.json" DestinationFiles="$(IntermediateOutputPath)trigger_config.bin-copy.json" />
+  </Target>
+  <Target Name="RestoreOldBinTriggerConfig" AfterTargets="IncrementalClean"
+          Condition="Exists('$(IntermediateOutputPath)trigger_config.bin-copy.json')">
+    <Copy Condition="!Exists('$(OutDir)Assets\trigger_config.json')"
+          SourceFiles="$(IntermediateOutputPath)trigger_config.bin-copy.json" DestinationFiles="$(OutDir)Assets\trigger_config.json" />
+    <Delete Files="$(IntermediateOutputPath)trigger_config.bin-copy.json" />
+  </Target>
 
 </Project>

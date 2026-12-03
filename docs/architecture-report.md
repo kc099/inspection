@@ -202,7 +202,7 @@ flowchart TD
     GEOYOLO --> FOUND
     FOUND -- no --> RJ1["REJECT (fail-safe - nothing slips through)"]
     FOUND -- yes --> CLIP{"Outer contour touches the frame edge?"}
-    CLIP -- yes --> RJ2["REJECT - component clipped"]
+    CLIP -- "yes: ring cut by the frame, not measurable - geometry skipped, Mask R-CNN decides" --> RESIZE
     CLIP -- no --> EVAL["Evaluate(): compare 6 metrics to the active model's thresholds"]
     EVAL --> REWORKQ{"Any 'rework' metric out of range?"}
     REWORKQ -- yes --> RW["REWORK - stop (shape issue, checked first)"]

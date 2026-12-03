@@ -1,0 +1,2 @@
+# RoboViz models (Mask R-CNN 168 MB > GitHub's 100 MB file limit): stored with Git LFS
+RoboViz/Assets/*.onnx filter=lfs diff=lfs merge=lfs -text

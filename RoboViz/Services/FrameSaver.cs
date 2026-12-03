@@ -33,7 +33,8 @@ public sealed class FrameSnapshot
 /// bounded; when it is full (slow disk) new frames are DROPPED, never waited on,
 /// so the trigger pipeline is never blocked.
 ///
-/// Files: {RootFolder}\yyyy-MM-dd\HHmmss_fff_T{group}_CAM{n}_{VERDICT}.bmp
+/// Files: {RootFolder}\CAM{n}\yyyy-MM-dd\HHmmss_fff_T{group}_CAM{n}.bmp
+/// (one folder per camera; the shared HHmmss_fff prefix ties the views of one part together).
 /// BMP is used because it needs no CPU-side compression (YOLO geometry runs on CPU).
 /// </summary>
 public sealed class FrameSaver : IDisposable
@@ -126,12 +127,11 @@ public sealed class FrameSaver : IDisposable
 
     /// <summary>
     /// Queue snapshots for writing. Never blocks: if the queue is full the frame is dropped.
-    /// Arrays are index-aligned (snapshot i belongs to camera slot slots[i], verdict verdicts[i]).
+    /// Arrays are index-aligned (snapshot i belongs to camera slot slots[i]).
     /// </summary>
-    public void Enqueue(FrameSnapshot?[] snaps, DateTime triggerTime, int triggerGroup,
-        int[] slots, string[] verdicts)
+    public void Enqueue(FrameSnapshot?[] snaps, DateTime triggerTime, int triggerGroup, int[] slots)
     {
-        string dayFolder = Path.Combine(RootFolder, triggerTime.ToString("yyyy-MM-dd"));
+        string day = triggerTime.ToString("yyyy-MM-dd");
         string stamp = triggerTime.ToString("HHmmss_fff");
 
         for (int i = 0; i < snaps.Length; i++)
@@ -139,11 +139,13 @@ public sealed class FrameSaver : IDisposable
             var snap = snaps[i];
             if (snap == null) continue;
 
-            string name = $"{stamp}_T{triggerGroup}_CAM{slots[i] + 1}_{verdicts[i]}.bmp";
+            string cam = $"CAM{slots[i] + 1}";
+            string name = $"{stamp}_T{triggerGroup}_{cam}.bmp";
+            string path = Path.Combine(RootFolder, cam, day, name);
             bool queued = false;
             try
             {
-                queued = !_disposed && _queue.TryAdd((snap, Path.Combine(dayFolder, name)));
+                queued = !_disposed && _queue.TryAdd((snap, path));
             }
             catch (InvalidOperationException) { } // completed during shutdown
 

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Offline benchmark for the trigger-group-2 pipeline (CAM2 + CAM3 + CAM4).
+    Feeds real frames through the same inspection code TriggerService uses and reports
+    per-set latency plus every verdict/measurement/detection for before/after comparison.
+
+    Build against another copy of RoboViz (e.g. a baseline snapshot) with:
+      dotnet build -c Release -p:RoboVizProject=(path to RoboViz.csproj) -p:BenchBaseline=true
+    Run options are documented at the top of Program.cs.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RoboVizProject Condition="'$(RoboVizProject)' == ''">..\RoboViz\RoboViz.csproj</RoboVizProject>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(BenchBaseline)' == 'true'">
+    <DefineConstants>$(DefineConstants);BASELINE</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(RoboVizProject)" />
+  </ItemGroup>
+
+</Project>
