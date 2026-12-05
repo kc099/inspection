@@ -40,6 +40,45 @@ public class CameraManager : IFrameSource, IDisposable
     private readonly CameraSettings?[] _armedSettings; // read back from each camera after it was armed
     private bool _sdkInitialized;
 
+    // ── Camera health / reconnect (2026-12-05) ──
+    // A camera that stops delivering (dropped off the network, SDK error, an exception while handling a frame) used to
+    // stay silent until the program was restarted: errors from GetImageBuffer were ignored and an exception ended the
+    // camera's grab thread. Now every such event is written to runtime.log and the camera is re-opened (same trigger
+    // setup and camera settings) on: an SDK disconnect event, IsConnected = false, repeated GetImageBuffer errors, or a
+    // request from the pipeline (parts without this camera's frame while the other cameras of its group delivered).
+    private const uint GrabTimeoutMs = 1000;           // short, so a reconnect request is acted on within ~1 s
+    private const int ErrorsBeforeReconnect = 20;      // GetImageBuffer errors in a row (timeouts do not count)
+    private const long ConnectedCheckIntervalMs = 5000;
+    private static readonly DeviceTLayerType EnumLayers = DeviceTLayerType.MvGigEDevice | DeviceTLayerType.MvUsbDevice
+        | DeviceTLayerType.MvGenTLGigEDevice | DeviceTLayerType.MvGenTLCXPDevice
+        | DeviceTLayerType.MvGenTLCameraLinkDevice | DeviceTLayerType.MvGenTLXoFDevice;
+    private static readonly object ReconnectLock = new();  // one camera re-opens at a time
+
+    private CameraSlotConfig[] _slotConfigs = [];       // hardware-trigger setup, re-applied on a reconnect
+    private volatile bool _hwMode;
+    private readonly string?[] _serials;                // serial number of the camera opened in each slot
+    private readonly IDeviceInfo?[] _openedInfo;
+    private readonly object[] _deviceLocks;             // guards _devices[slot] / _clockSync[slot] swaps
+    private readonly SlotHealth[] _health;
+
+    /// <summary>Per-slot camera state; fields guarded by lock (this).</summary>
+    private sealed class SlotHealth
+    {
+        public bool Armed;
+        public string State = "OK";            // OK | DISCONNECTED | RECONNECTING | RECONNECT FAILED
+        public bool ReconnectPending;
+        public string? ReconnectReason;
+        public int Attempt;                    // re-open attempts since the request
+        public DateTime NextAttemptAt;
+        public int Reconnects;                 // successful re-opens since the stream started
+        public DateTime? LastReconnectAt;
+        public string? LastProblem;
+        public DateTime? LastProblemAt;
+        public int ConsecutiveErrors;
+        public long LastConnectedCheck;
+        public long LostPacketFrames;
+    }
+
     public CameraManager()
     {
         int count = CameraIndices.Length;
@@ -54,10 +93,16 @@ public class CameraManager : IFrameSource, IDisposable
         _grabThreads = new Thread?[count];
         _grabbing = new bool[count];
         _armedSettings = new CameraSettings?[count];
+        _serials = new string?[count];
+        _openedInfo = new IDeviceInfo?[count];
+        _deviceLocks = new object[count];
+        _health = new SlotHealth[count];
         for (int i = 0; i < count; i++)
         {
             _frameLocks[i] = new object();
             _frameArrived[i] = new ManualResetEventSlim(false);
+            _deviceLocks[i] = new object();
+            _health[i] = new SlotHealth();
         }
     }
 
@@ -89,11 +134,7 @@ public class CameraManager : IFrameSource, IDisposable
         }
 
         _deviceInfoList.Clear();
-        var layerType = DeviceTLayerType.MvGigEDevice | DeviceTLayerType.MvUsbDevice
-            | DeviceTLayerType.MvGenTLGigEDevice | DeviceTLayerType.MvGenTLCXPDevice
-            | DeviceTLayerType.MvGenTLCameraLinkDevice | DeviceTLayerType.MvGenTLXoFDevice;
-
-        int result = DeviceEnumerator.EnumDevices(layerType, out var deviceList);
+        int result = DeviceEnumerator.EnumDevices(EnumLayers, out var deviceList);
         if (result != MvError.MV_OK)
             throw new InvalidOperationException($"EnumDevices failed: 0x{result:X}");
 
@@ -252,6 +293,8 @@ public class CameraManager : IFrameSource, IDisposable
     public void StartHardwareTrigger(CameraSlotConfig[] slotConfigs, IProgress<string>? progress = null)
     {
         if (IsStreaming) return;
+        _slotConfigs = slotConfigs;
+        _hwMode = true;
 
         for (int slot = 0; slot < CameraIndices.Length; slot++)
         {
@@ -263,13 +306,68 @@ public class CameraManager : IFrameSource, IDisposable
             }
 
             progress?.Report($"Opening CAM {slot + 1} (index {camIdx}) [HW trigger]...");
-            var device = DeviceFactory.CreateDevice(_deviceInfoList[camIdx]);
+            var info = _deviceInfoList[camIdx];
+            string who = $"CAM {slot + 1}: device index {camIdx}, serial {GetSerialNumber(camIdx) ?? "?"}";
+            if (!OpenAndArm(slot, info, progress, who, reconnect: false, out string error))
+            {
+                progress?.Report($"CAM {slot + 1}: {error}");
+                LogStartup($"{who} FAILED: {error}");
+                continue;
+            }
+            _serials[slot] = GetSerialNumber(camIdx);
+            _openedInfo[slot] = info;
+            var h = _health[slot];
+            lock (h)
+            {
+                h.Armed = true; h.State = "OK"; h.ReconnectPending = false; h.Attempt = 0; h.Reconnects = 0;
+                h.LastReconnectAt = null; h.LastProblem = null; h.LastProblemAt = null; h.ConsecutiveErrors = 0;
+                h.LostPacketFrames = 0; h.LastConnectedCheck = Environment.TickCount64;
+            }
+
+            // Grab thread: waits in GetImageBuffer for the hardware-triggered frames; also re-opens the camera if needed.
+            _grabbing[slot] = true;
+            int capturedSlot = slot;
+            _grabThreads[slot] = new Thread(() => GrabThreadProc(capturedSlot))
+            {
+                IsBackground = true,
+                Name = $"CamGrab_HW_{slot}"
+            };
+            _grabThreads[slot]!.Start();
+
+            progress?.Report($"CAM {slot + 1}: armed [HW trigger]");
+        }
+
+        IsStreaming = true;
+        IsHardwareTrigger = true;
+    }
+
+    /// <summary>
+    /// Open one camera, put it in hardware-trigger mode with its slot's trigger source / delay and camera settings, start
+    /// streaming and install it in the slot. Used at start and to re-open a camera. Never throws; on failure the camera
+    /// is closed again and <paramref name="error"/> says why.
+    /// </summary>
+    private bool OpenAndArm(int slot, IDeviceInfo info, IProgress<string>? progress, string who, bool reconnect,
+        out string error)
+    {
+        error = "";
+        IDevice device;
+        try
+        {
+            device = DeviceFactory.CreateDevice(info);
+        }
+        catch (Exception ex)
+        {
+            error = $"CreateDevice failed: {ex.Message}";
+            return false;
+        }
+        try
+        {
             int result = device.Open();
             if (result != MvError.MV_OK)
             {
-                progress?.Report($"CAM {slot + 1}: Open failed 0x{result:X}");
-                LogStartup($"CAM {slot + 1}: device index {camIdx} (serial {GetSerialNumber(camIdx) ?? "?"}) OPEN FAILED 0x{result:X}");
-                continue;
+                error = $"Open failed 0x{result:X}";
+                try { device.Dispose(); } catch { }
+                return false;
             }
 
             // Optimize GigE packet size
@@ -280,8 +378,9 @@ public class CameraManager : IFrameSource, IDisposable
             }
 
             // Hardware trigger mode: opto-in (Line0) rising edge
-            string trigSrc = slot < slotConfigs.Length ? slotConfigs[slot].TriggerSource : "Line0";
-            double trigDelayUs = slot < slotConfigs.Length ? slotConfigs[slot].TriggerDelayUs : 50.0;
+            var cfg = slot < _slotConfigs.Length ? _slotConfigs[slot] : null;
+            string trigSrc = cfg?.TriggerSource ?? "Line0";
+            double trigDelayUs = cfg?.TriggerDelayUs ?? 50.0;
 
             device.Parameters.SetEnumValueByString("AcquisitionMode", "Continuous");
             device.Parameters.SetEnumValueByString("TriggerMode", "On");
@@ -292,7 +391,7 @@ public class CameraManager : IFrameSource, IDisposable
             Debug.WriteLine($"[CameraManager] CAM {slot + 1}: TriggerMode=On, Source={trigSrc}, Activation=RisingEdge, Delay={trigDelayUs}µs");
 
             // Optional per-camera image settings from camera_slots.json ("CameraSettings").
-            var camSettings = slot < slotConfigs.Length ? slotConfigs[slot].CameraSettings : null;
+            var camSettings = cfg?.CameraSettings;
             if (camSettings != null)
             {
                 progress?.Report($"CAM {slot + 1}: applying camera settings...");
@@ -301,36 +400,49 @@ public class CameraManager : IFrameSource, IDisposable
 
             // What the camera really runs with now (file settings applied, the camera's own values elsewhere).
             _armedSettings[slot] = ReadCameraSettings(device);
-            LogStartup($"CAM {slot + 1}: device index {camIdx}, serial {GetSerialNumber(camIdx) ?? "?"}, " +
+            LogStartup($"{who}{(reconnect ? " (re-opened)" : "")}, " +
                        $"settings {(camSettings != null ? "from camera_slots.json" : "NOT in camera_slots.json (camera's own values)")}" +
                        $" -> running with: {DescribeSettings(_armedSettings[slot])}");
 
-            _devices[slot] = device;
-            _clockSync[slot] = CameraClockSync.TryCreate(device, slot);
+            // The SDK reports a lost connection here (on its own thread): re-open the camera.
+            device.DeviceExceptionEvent += (_, e) => OnDeviceException(slot, device, e.MsgType.ToString());
 
-            // Start grab thread (blocks on GetImageBuffer until hardware trigger fires)
-            _grabbing[slot] = true;
-            int capturedSlot = slot;
-            _grabThreads[slot] = new Thread(() => GrabThreadProc(capturedSlot))
-            {
-                IsBackground = true,
-                Name = $"CamGrab_HW_{slot}"
-            };
-            _grabThreads[slot]!.Start();
-
+            var clock = CameraClockSync.TryCreate(device, slot);
             result = device.StreamGrabber.StartGrabbing();
             if (result != MvError.MV_OK)
             {
-                _grabbing[slot] = false;
-                progress?.Report($"CAM {slot + 1}: StartGrabbing failed 0x{result:X}");
-                continue;
+                error = $"StartGrabbing failed 0x{result:X}";
+                CloseQuietly(device);
+                return false;
             }
 
-            progress?.Report($"CAM {slot + 1}: armed [HW trigger]");
+            lock (_deviceLocks[slot])
+            {
+                if (reconnect && !Volatile.Read(ref _grabbing[slot]))
+                {
+                    // StopStreaming ran while this camera was being re-opened: do not leave it open.
+                    CloseQuietly(device);
+                    error = "stream stopped";
+                    return false;
+                }
+                _devices[slot] = device;
+                _clockSync[slot] = clock;
+            }
+            return true;
         }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            CloseQuietly(device);
+            return false;
+        }
+    }
 
-        IsStreaming = true;
-        IsHardwareTrigger = true;
+    private static void CloseQuietly(IDevice device)
+    {
+        try { device.StreamGrabber.StopGrabbing(); } catch { }
+        try { device.Close(); } catch { }
+        try { device.Dispose(); } catch { }
     }
 
     /// <summary>
@@ -543,29 +655,32 @@ public class CameraManager : IFrameSource, IDisposable
 
         // Signal all threads to stop
         for (int i = 0; i < _grabbing.Length; i++)
-            _grabbing[i] = false;
+            Volatile.Write(ref _grabbing[i], false);
 
-        // Wait for threads to finish
+        // Wait for threads to finish (a camera being re-opened can take a few seconds)
         for (int i = 0; i < _grabThreads.Length; i++)
         {
-            _grabThreads[i]?.Join(2000);
+            _grabThreads[i]?.Join(5000);
             _grabThreads[i] = null;
         }
 
         // Stop grabbing and close devices
         for (int i = 0; i < _devices.Length; i++)
         {
-            if (_devices[i] != null)
+            IDevice? device;
+            lock (_deviceLocks[i])
             {
-                try { _devices[i]!.StreamGrabber.StopGrabbing(); } catch { }
-                try { _devices[i]!.Close(); } catch { }
-                try { _devices[i]!.Dispose(); } catch { }
+                device = _devices[i];
                 _devices[i] = null;
+                _clockSync[i] = null;
             }
-            _clockSync[i] = null;
+            if (device != null) CloseQuietly(device);
             _armedSettings[i] = null;
+            var h = _health[i];
+            lock (h) { h.Armed = false; h.ReconnectPending = false; h.State = "OK"; }
         }
 
+        _hwMode = false;
         IsStreaming = false;
         IsHardwareTrigger = false;
     }
@@ -607,59 +722,324 @@ public class CameraManager : IFrameSource, IDisposable
         return frames;
     }
 
+    /// <summary>
+    /// One thread per camera: takes the hardware-triggered frames from the SDK and publishes the newest one. It never
+    /// ends because of an error (until 2026-12-05 an exception here ended the thread: the crash handler then showed a
+    /// message box ON this thread and the camera stayed frozen until a restart, while the other cameras ran on).
+    /// It also re-opens its camera when a reconnect is pending.
+    /// </summary>
     private void GrabThreadProc(int slot)
     {
-        var device = _devices[slot];
-        if (device == null) return;
-
-        // Hardware trigger: use longer timeout since frames only arrive on sensor fire
-        uint grabTimeout = IsHardwareTrigger ? 5000u : 1000u;
-
-        while (_grabbing[slot])
+        var h = _health[slot];
+        while (Volatile.Read(ref _grabbing[slot]))
         {
-            int result = device.StreamGrabber.GetImageBuffer(grabTimeout, out IFrameOut? frameOut);
-            if (result == MvError.MV_OK && frameOut != null)
+            bool reconnectNow;
+            lock (h) reconnectNow = h.ReconnectPending && DateTime.Now >= h.NextAttemptAt;
+            if (reconnectNow)
             {
-                try
+                Reconnect(slot);
+                continue;
+            }
+
+            IDevice? device;
+            lock (_deviceLocks[slot]) device = _devices[slot];
+            if (device == null)
+            {
+                Thread.Sleep(200); // camera closed after a failed re-open; the next attempt is scheduled
+                continue;
+            }
+
+            try
+            {
+                GrabOne(slot, device, h);
+            }
+            catch (Exception ex)
+            {
+                NoteProblem(slot, $"frame handling failed: {ex.GetType().Name}: {ex.Message}");
+                RuntimeLog.WriteLimited($"grab-ex-{slot}", TimeSpan.FromMinutes(1),
+                    () => $"[Camera] CAM {slot + 1}: frame handling failed - frame dropped, camera keeps running: {ex}");
+                Thread.Sleep(20);
+            }
+        }
+    }
+
+    private void GrabOne(int slot, IDevice device, SlotHealth h)
+    {
+        int result = device.StreamGrabber.GetImageBuffer(GrabTimeoutMs, out IFrameOut? frameOut);
+        if (result != MvError.MV_OK || frameOut == null)
+        {
+            if (result == MvError.MV_OK || result == MvError.MV_E_NODATA || result == MvError.MV_E_GC_TIMEOUT)
+            {
+                // No frame within the timeout: normal between triggers. A camera that dropped off the network can leave
+                // GetImageBuffer timing out like this for ever, so check every few seconds that it is still connected.
+                CheckStillConnected(slot, device, h);
+                return;
+            }
+            int n;
+            lock (h) n = ++h.ConsecutiveErrors;
+            NoteProblem(slot, $"GetImageBuffer error 0x{result:X}");
+            RuntimeLog.WriteLimited($"grab-err-{slot}", TimeSpan.FromMinutes(1),
+                () => $"[Camera] CAM {slot + 1}: GetImageBuffer error 0x{result:X} ({n} in a row)");
+            if (n >= ErrorsBeforeReconnect)
+                RequestReconnectInternal(slot, $"{n} GetImageBuffer errors in a row (last 0x{result:X})");
+            Thread.Sleep(20); // an error can come back at once: do not spin a core
+            return;
+        }
+
+        lock (h) h.ConsecutiveErrors = 0;
+        try
+        {
+            long lost = Convert.ToInt64(frameOut.LostPacket);
+            if (lost > 0)
+            {
+                long frames;
+                lock (h) frames = ++h.LostPacketFrames;
+                RuntimeLog.WriteLimited($"lost-{slot}", TimeSpan.FromMinutes(1),
+                    () => $"[Camera] CAM {slot + 1}: frame {frameOut.FrameNum} arrived with {lost} lost packet(s) - the image " +
+                          $"may be incomplete ({frames} such frame(s) since the stream started)");
+            }
+
+            var bmp = frameOut.Image.ToBitmap();
+            if (bmp != null)
+            {
+                var clock = _clockSync[slot];
+                var captureTime = clock?.ToHostTime((long)frameOut.DevTimeStamp);
+                if (captureTime is DateTime ct)
                 {
-                    var bmp = frameOut.Image.ToBitmap();
-                    if (bmp != null)
+                    // Sanity check: capture must precede arrival by a plausible transfer time
+                    double latencyMs = (DateTime.Now - ct).TotalMilliseconds;
+                    Debug.WriteLine($"[CameraManager] CAM {slot + 1}: capture->arrival {latencyMs:F1}ms");
+                    if (latencyMs < 0 || latencyMs > 1000)
                     {
-                        var captureTime = _clockSync[slot]?.ToHostTime((long)frameOut.DevTimeStamp);
-                        if (captureTime is DateTime ct)
-                        {
-                            // Sanity check: capture must precede arrival by a plausible transfer time
-                            double latencyMs = (DateTime.Now - ct).TotalMilliseconds;
-                            Debug.WriteLine($"[CameraManager] CAM {slot + 1}: capture->arrival {latencyMs:F1}ms");
-                            if (latencyMs < 0 || latencyMs > 1000)
-                            {
-                                Debug.WriteLine($"[CameraManager] CAM {slot + 1}: implausible capture time, discarding and resyncing");
-                                captureTime = null;
-                                _clockSync[slot]!.Resync(device);
-                            }
-                        }
-
-                        lock (_frameLocks[slot])
-                        {
-                            _latestFrames[slot]?.Dispose();
-                            _latestFrames[slot] = bmp;
-                            _latestCaptureTimes[slot] = captureTime;
-                            _latestArrivalTimes[slot] = DateTime.Now;
-                            _frameSequence[slot]++;
-                            Monitor.PulseAll(_frameLocks[slot]); // wake WaitForFrameAfter callers
-                        }
-                        // Signal any thread waiting for a new frame on this slot
-                        _frameArrived[slot].Set();
-
-                        // Keep the camera/PC clock pairing fresh (drift); done after signalling so it never delays a frame
-                        _clockSync[slot]?.ResyncIfStale(device);
+                        Debug.WriteLine($"[CameraManager] CAM {slot + 1}: implausible capture time, discarding and resyncing");
+                        captureTime = null;
+                        clock!.Resync(device);
                     }
                 }
-                finally
+
+                lock (_frameLocks[slot])
                 {
-                    device.StreamGrabber.FreeImageBuffer(frameOut);
+                    _latestFrames[slot]?.Dispose();
+                    _latestFrames[slot] = bmp;
+                    _latestCaptureTimes[slot] = captureTime;
+                    _latestArrivalTimes[slot] = DateTime.Now;
+                    _frameSequence[slot]++;
+                    Monitor.PulseAll(_frameLocks[slot]); // wake WaitForFrameAfter callers
                 }
+                // Signal any thread waiting for a new frame on this slot
+                _frameArrived[slot].Set();
+
+                // A frame arrived: a camera marked disconnected is evidently back.
+                lock (h)
+                {
+                    if (h.State == "DISCONNECTED") h.State = "OK";
+                }
+
+                // Keep the camera/PC clock pairing fresh (drift); done after signalling so it never delays a frame
+                clock?.ResyncIfStale(device);
             }
+        }
+        finally
+        {
+            device.StreamGrabber.FreeImageBuffer(frameOut);
+        }
+    }
+
+    private void CheckStillConnected(int slot, IDevice device, SlotHealth h)
+    {
+        long now = Environment.TickCount64;
+        lock (h)
+        {
+            if (now - h.LastConnectedCheck < ConnectedCheckIntervalMs) return;
+            h.LastConnectedCheck = now;
+        }
+        bool connected;
+        try { connected = device.IsConnected; }
+        catch { return; } // unknown: GetImageBuffer errors / the SDK event / the pipeline still catch a dead camera
+        if (connected) return;
+        NoteProblem(slot, "camera not connected", "DISCONNECTED");
+        RequestReconnectInternal(slot, "the SDK reports the camera as not connected");
+    }
+
+    /// <summary>SDK device exception (e.g. DisConnect), raised on an SDK thread.</summary>
+    private void OnDeviceException(int slot, IDevice device, string type)
+    {
+        try
+        {
+            lock (_deviceLocks[slot])
+            {
+                if (!ReferenceEquals(_devices[slot], device)) return; // an old device that was already replaced
+            }
+            NoteProblem(slot, $"camera reported {type}", "DISCONNECTED");
+            RuntimeLog.Write($"[Camera] CAM {slot + 1}: SDK device exception {type} (serial {_serials[slot] ?? "?"})");
+            RequestReconnectInternal(slot, $"SDK device exception {type}");
+        }
+        catch { } // never let anything escape into the SDK's thread
+    }
+
+    private void NoteProblem(int slot, string text, string? state = null)
+    {
+        var h = _health[slot];
+        lock (h)
+        {
+            h.LastProblem = text;
+            h.LastProblemAt = DateTime.Now;
+            if (state != null && h.State != "RECONNECTING") h.State = state;
+        }
+    }
+
+    /// <inheritdoc/>
+    public void RequestReconnect(int slot, string reason, DateTime noFrameSince)
+    {
+        if (slot < 0 || slot >= _health.Length) return;
+        DateTime last;
+        long seq;
+        lock (_frameLocks[slot])
+        {
+            last = _latestArrivalTimes[slot];
+            seq = _frameSequence[slot];
+        }
+        if (seq > 0 && last >= noFrameSince)
+        {
+            // The camera is delivering; its frames just did not reach those parts in time. Re-opening would not help.
+            RuntimeLog.WriteLimited($"no-reconnect-{slot}", TimeSpan.FromMinutes(1),
+                () => $"[Camera] CAM {slot + 1}: {reason}, but the camera delivered a frame at {last:HH:mm:ss.fff} " +
+                      $"(after {noFrameSince:HH:mm:ss.fff}) - not re-opened; its frames are not reaching the parts in time");
+            return;
+        }
+        RequestReconnectInternal(slot, reason);
+    }
+
+    private void RequestReconnectInternal(int slot, string reason)
+    {
+        if (!_hwMode) return; // re-opening re-applies the hardware-trigger setup; continuous streaming is not used on the line
+        var h = _health[slot];
+        bool first;
+        lock (h)
+        {
+            if (!h.Armed) return;
+            first = !h.ReconnectPending;
+            if (first)
+            {
+                h.ReconnectPending = true;
+                h.ReconnectReason = reason;
+                h.Attempt = 0;
+                h.NextAttemptAt = DateTime.Now;
+            }
+        }
+        if (first) RuntimeLog.Write($"[Camera] CAM {slot + 1}: reconnect requested - {reason}");
+    }
+
+    /// <summary>Close and re-open the camera of a slot (runs on its grab thread). Retries with back-off on failure.</summary>
+    private void Reconnect(int slot)
+    {
+        var h = _health[slot];
+        int attempt;
+        string? reason;
+        lock (h)
+        {
+            attempt = ++h.Attempt;
+            reason = h.ReconnectReason;
+            h.State = "RECONNECTING";
+        }
+        RuntimeLog.Write($"[Camera] CAM {slot + 1}: re-opening the camera, attempt {attempt} ({reason})");
+        var sw = Stopwatch.StartNew();
+
+        IDevice? old;
+        lock (_deviceLocks[slot])
+        {
+            old = _devices[slot];
+            _devices[slot] = null;
+            _clockSync[slot] = null;
+        }
+        if (old != null) CloseQuietly(old);
+
+        bool ok = false;
+        string error;
+        lock (ReconnectLock)
+        {
+            if (!Volatile.Read(ref _grabbing[slot]))
+                error = "stream stopped";
+            else if (CurrentDeviceInfo(slot) is IDeviceInfo info)
+                ok = OpenAndArm(slot, info, null, $"CAM {slot + 1}: serial {_serials[slot] ?? "?"}", reconnect: true, out error);
+            else
+                error = "camera not found";
+        }
+
+        TimeSpan wait = TimeSpan.FromSeconds(attempt switch { 1 => 2, 2 => 5, 3 => 10, _ => 30 });
+        int reconnects;
+        lock (h)
+        {
+            if (ok)
+            {
+                h.State = "OK";
+                h.ReconnectPending = false;
+                h.Attempt = 0;
+                h.Reconnects++;
+                h.LastReconnectAt = DateTime.Now;
+                h.ConsecutiveErrors = 0;
+                h.LastConnectedCheck = Environment.TickCount64;
+            }
+            else
+            {
+                h.State = "RECONNECT FAILED";
+                h.LastProblem = $"re-open failed: {error}";
+                h.LastProblemAt = DateTime.Now;
+                h.NextAttemptAt = DateTime.Now + wait;
+            }
+            reconnects = h.Reconnects;
+        }
+        if (ok)
+        {
+            string msg = $"[Camera] CAM {slot + 1}: re-opened in {sw.ElapsedMilliseconds} ms (re-open #{reconnects} since the stream started)";
+            RuntimeLog.Write(msg);
+            LogStartup(msg);
+        }
+        else
+        {
+            RuntimeLog.Write($"[Camera] CAM {slot + 1}: re-open attempt {attempt} failed after {sw.ElapsedMilliseconds} ms: " +
+                             $"{error}; next attempt in {wait.TotalSeconds:F0} s");
+        }
+    }
+
+    /// <summary>
+    /// Device entry for re-opening a slot's camera: a camera that dropped off the network can come back with a new
+    /// enumeration entry, so it is looked up again by serial number; the entry used at start is the fallback.
+    /// </summary>
+    private IDeviceInfo? CurrentDeviceInfo(int slot)
+    {
+        string? serial = _serials[slot];
+        try
+        {
+            if (serial != null && DeviceEnumerator.EnumDevices(EnumLayers, out var list) == MvError.MV_OK)
+            {
+                var match = list.FirstOrDefault(d =>
+                    string.Equals(d.SerialNumber?.Trim(), serial, StringComparison.OrdinalIgnoreCase));
+                if (match != null) return match;
+                RuntimeLog.Write($"[Camera] CAM {slot + 1}: serial {serial} not found among {list.Count()} camera(s) - " +
+                                 "trying the device entry from the start");
+            }
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Write($"[Camera] CAM {slot + 1}: camera enumeration failed: {ex.Message}");
+        }
+        return _openedInfo[slot];
+    }
+
+    /// <summary>State of a slot's camera for the UI.</summary>
+    public CameraSlotStatus GetSlotStatus(int slot)
+    {
+        if (slot < 0 || slot >= _health.Length)
+            return new CameraSlotStatus(false, "OK", null, 0, null, null, null, 0, null, 0);
+        DateTime? lastFrame;
+        lock (_frameLocks[slot])
+            lastFrame = _frameSequence[slot] > 0 ? _latestArrivalTimes[slot] : null;
+        var h = _health[slot];
+        lock (h)
+        {
+            return new CameraSlotStatus(h.Armed, h.State, lastFrame, h.Reconnects, h.LastReconnectAt, h.LastProblem,
+                h.LastProblemAt, h.Attempt, h.ReconnectPending ? h.NextAttemptAt : null, h.LostPacketFrames);
         }
     }
 
@@ -683,3 +1063,15 @@ public class CameraManager : IFrameSource, IDisposable
         }
     }
 }
+
+/// <summary>State of one camera slot (<see cref="CameraManager.GetSlotStatus"/>).</summary>
+/// <param name="Armed">The slot has a camera that was opened in hardware-trigger mode.</param>
+/// <param name="State">OK, DISCONNECTED, RECONNECTING or RECONNECT FAILED.</param>
+/// <param name="LastFrameAt">PC time of the camera's latest frame (null: none since the program started).</param>
+/// <param name="Reconnects">Successful re-opens since the stream started.</param>
+/// <param name="Attempt">Re-open attempts for the pending reconnect (0 = none pending or not tried yet).</param>
+/// <param name="NextAttemptAt">When the next re-open is tried (null: no reconnect pending).</param>
+/// <param name="LostPacketFrames">Frames that arrived with lost packets since the stream started.</param>
+public sealed record CameraSlotStatus(bool Armed, string State, DateTime? LastFrameAt, int Reconnects,
+    DateTime? LastReconnectAt, string? LastProblem, DateTime? LastProblemAt, int Attempt, DateTime? NextAttemptAt,
+    long LostPacketFrames);

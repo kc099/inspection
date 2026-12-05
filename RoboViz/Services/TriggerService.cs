@@ -37,6 +37,23 @@ public class TriggerService : IDisposable
 
     public bool IsRunning => _running;
 
+    /// <summary>
+    /// Parts in a row that had no frame from <paramref name="slot"/> while another camera of its trigger group delivered,
+    /// and when the first of them came (null when the camera delivered for the latest part). For the tile status.
+    /// </summary>
+    public (int Count, DateTime? Since) GetMissedParts(int slot)
+    {
+        if (!_running) return (0, null);
+        try
+        {
+            foreach (var g in _groups.Values.ToArray())
+                if (g.TryGetMissed(slot, out int count, out DateTime since))
+                    return count > 0 ? (count, since) : (0, null);
+        }
+        catch { }
+        return (0, null);
+    }
+
     /// <summary>Raised (on a worker thread) as soon as the output decision for a part is known.</summary>
     public event Action<CoilDecision>? CoilDecided;
 
@@ -182,7 +199,8 @@ public class TriggerService : IDisposable
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1} frame wait failed: {ex.Message}");
+                RuntimeLog.WriteLimited($"wait-{cfg.Slot}", TimeSpan.FromMinutes(1),
+                    () => $"[Trigger] CAM {cfg.Slot + 1}: taking the frame failed: {ex.Message}");
                 Thread.Sleep(100);
                 continue;
             }
@@ -197,7 +215,7 @@ public class TriggerService : IDisposable
             }
             catch (Exception ex)
             {
-                MaskRCNNDetector.LogDiag($"[Trigger] CAM {cfg.Slot + 1} worker error: {ex}");
+                RuntimeLog.Write($"[Trigger] CAM {cfg.Slot + 1}: worker error: {ex}");
             }
         }
         Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1} worker stopped.");
@@ -206,41 +224,72 @@ public class TriggerService : IDisposable
     private void ProcessFrame(CameraSlotConfig cfg, GroupPipeline group, CameraFrame frame)
     {
         // Copy pixels for the archive before inference touches the bitmap (GDI+ forbids concurrent LockBits).
-        var snapshot = _frameSaver?.Enabled == true ? FrameSaver.Snapshot([frame.Image])[0] : null;
+        FrameSnapshot? snapshot = null;
+        try
+        {
+            snapshot = _frameSaver?.Enabled == true ? FrameSaver.Snapshot([frame.Image])[0] : null;
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.WriteLimited($"snapshot-{cfg.Slot}", TimeSpan.FromMinutes(1),
+                () => $"[Trigger] CAM {cfg.Slot + 1}: copy for frame saving failed, frame not saved: {ex.Message}");
+        }
         var part = group.AddFrame(cfg.Slot, frame, snapshot);
 
-        var sw = Stopwatch.StartNew();
-        InspectionResult result;
+        // Once the frame belongs to a part, the part must get this camera's verdict and completion whatever happens,
+        // or it never finishes (no result, READY stays low). Any exception: this camera's verdict is PASS.
+        bool verdictGiven = false;
+        InspectionResult? result = null;
         try
         {
-            result = _inspection != null
-                ? _inspection.Inspect(frame.Image, group.Id, cfg.SkipGeoMeasurement, cfg.Slot)
-                : Error("Not ready: model not loaded");
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                result = _inspection != null
+                    ? _inspection.Inspect(frame.Image, group.Id, cfg.SkipGeoMeasurement, cfg.Slot)
+                    : Error("Not ready: model not loaded");
+            }
+            catch (Exception ex)
+            {
+                RuntimeLog.Write($"[Trigger] Part #{part.Id}: CAM {cfg.Slot + 1} inspection FAILED - this camera passes the part: {ex}");
+                result = InspectionResult.PassAfterError($"Inspection failed: {ex.Message}");
+            }
+            long inspectMs = sw.ElapsedMilliseconds;
+
+            // Decide (and possibly fire) the output coil before spending time on overlays.
+            group.OnVerdict(part, cfg.Slot, result, inspectMs);
+            verdictGiven = true;
+
+            try
+            {
+                if (_inspection != null) _inspection.BuildOverlay(result, frame.Image, cfg.Slot);
+                else result.OverlayImage = frame.Image;
+            }
+            catch (Exception ex)
+            {
+                RuntimeLog.WriteLimited($"overlay-{cfg.Slot}", TimeSpan.FromMinutes(1),
+                    () => $"[Trigger] CAM {cfg.Slot + 1}: overlay failed, raw frame shown: {ex.Message}");
+                result.OverlayImage = frame.Image;
+            }
+            if (!ReferenceEquals(result.OverlayImage, frame.Image))
+                frame.Image.Dispose();
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1}: inspection FAILED: {ex}");
-            result = Error($"Inspection failed: {ex.Message}");
+            RuntimeLog.Write($"[Trigger] Part #{part.Id}: CAM {cfg.Slot + 1} processing failed - this camera passes the part: {ex}");
+            if (!verdictGiven)
+            {
+                result = InspectionResult.PassAfterError($"Processing failed: {ex.Message}");
+                result.OverlayImage = frame.Image;
+                try { group.OnVerdict(part, cfg.Slot, result, 0); }
+                catch (Exception ex2) { RuntimeLog.Write($"[Trigger] Part #{part.Id}: CAM {cfg.Slot + 1} verdict failed: {ex2}"); }
+            }
         }
-        long inspectMs = sw.ElapsedMilliseconds;
-
-        // Decide (and possibly fire) the output coil before spending time on overlays.
-        group.OnVerdict(part, cfg.Slot, result, inspectMs);
-
-        try
+        finally
         {
-            if (_inspection != null) _inspection.BuildOverlay(result, frame.Image, cfg.Slot);
-            else result.OverlayImage = frame.Image;
+            try { group.OnCompleted(part, cfg.Slot); }
+            catch (Exception ex) { RuntimeLog.Write($"[Trigger] Part #{part.Id}: CAM {cfg.Slot + 1} completion failed: {ex}"); }
         }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[Pipeline-G{group.Id}] CAM {cfg.Slot + 1}: overlay failed: {ex.Message}");
-            result.OverlayImage = frame.Image;
-        }
-        if (!ReferenceEquals(result.OverlayImage, frame.Image))
-            frame.Image.Dispose();
-
-        group.OnCompleted(part, cfg.Slot);
     }
 
     private static InspectionResult Error(string message) => new()
@@ -475,13 +524,91 @@ public class TriggerService : IDisposable
 
         private void OnWindowElapsed(Part part)
         {
-            bool complete;
+            try
+            {
+                bool complete;
+                lock (_lock)
+                {
+                    if (part.Finalized || part.WindowClosed) return;
+                    complete = CloseWindowLocked(part);
+                }
+                if (complete) FinalizePart(part);
+            }
+            catch (Exception ex)
+            {
+                // Timer callback: an exception here would end the whole program.
+                RuntimeLog.Write($"[Pipeline-G{Id}] Part #{part.Id}: window close failed: {ex}");
+            }
+        }
+
+        // ── Missing-camera watchdog ──
+        // A camera of this group that sends no frame for a part while another camera of the group did is "missing".
+        // The part is decided by the cameras that delivered (a missing camera never rejects; user decision
+        // 2026-12-05). After MissesBeforeReconnect such parts in a row the camera source is asked to re-open that
+        // camera (it does so only if the camera really received nothing), and again every ReRequestEvery parts after.
+        private const int MissesBeforeReconnect = 3;
+        private const int ReRequestEvery = 10;
+        private readonly Dictionary<int, (int Count, DateTime Since)> _missed = [];
+
+        /// <summary>Parts in a row without a frame from <paramref name="slot"/> (while others delivered), and the
+        /// first one's time.</summary>
+        public bool TryGetMissed(int slot, out int count, out DateTime since)
+        {
             lock (_lock)
             {
-                if (part.Finalized || part.WindowClosed) return;
-                complete = CloseWindowLocked(part);
+                if (_missed.TryGetValue(slot, out var m)) { count = m.Count; since = m.Since; return true; }
             }
-            if (complete) FinalizePart(part);
+            count = 0;
+            since = default;
+            return _slots.Any(s => s.Slot == slot);
+        }
+
+        private void TrackMissing(Part part, string verdicts)
+        {
+            var missing = new List<(int Slot, int Count, DateTime Since)>();
+            var back = new List<(int Slot, int Count, DateTime Since)>();
+            lock (_lock)
+            {
+                if (part.Frames.Count == 0) return;
+                foreach (var s in _slots)
+                {
+                    if (part.Frames.ContainsKey(s.Slot))
+                    {
+                        if (_missed.Remove(s.Slot, out var m)) back.Add((s.Slot, m.Count, m.Since));
+                    }
+                    else
+                    {
+                        var m = _missed.TryGetValue(s.Slot, out var prev) ? (prev.Count + 1, prev.Since) : (1, part.FirstArrival);
+                        _missed[s.Slot] = m;
+                        missing.Add((s.Slot, m.Item1, m.Item2));
+                    }
+                }
+            }
+
+            string delivered = string.Join(", ", part.Frames.Keys.OrderBy(k => k).Select(k => $"CAM{k + 1}"));
+            foreach (var (slot, count, since) in back)
+                RuntimeLog.Write($"[Pipeline-G{Id}] CAM {slot + 1} frames are back (part #{part.Id}) after {count} part(s) " +
+                                 $"without them since {since:HH:mm:ss.fff}");
+            foreach (var (slot, count, since) in missing)
+            {
+                string text = $"[Pipeline-G{Id}] Part #{part.Id}: no frame from CAM {slot + 1} within {WindowMs} ms " +
+                              $"({count} part(s) in a row since {since:HH:mm:ss.fff}); decided by {delivered}: {verdicts}";
+                if (count == 1) RuntimeLog.Write(text);
+                else RuntimeLog.WriteLimited($"missing-G{Id}-{slot}", TimeSpan.FromMinutes(1), () => text);
+
+                if (count == MissesBeforeReconnect || (count > MissesBeforeReconnect && (count - MissesBeforeReconnect) % ReRequestEvery == 0))
+                {
+                    try
+                    {
+                        _owner._cameras?.RequestReconnect(slot,
+                            $"no frame in {count} trigger-{Id} parts in a row (since {since:HH:mm:ss}) while {delivered} delivered", since);
+                    }
+                    catch (Exception ex)
+                    {
+                        RuntimeLog.Write($"[Pipeline-G{Id}] CAM {slot + 1}: reconnect request failed: {ex.Message}");
+                    }
+                }
+            }
         }
 
         /// <summary>Mark cameras that sent nothing as missing. Returns true if the part is now complete.</summary>
@@ -597,6 +724,16 @@ public class TriggerService : IDisposable
                 : "capture -> verdict: n/a (camera clocks not synced)";
             Debug.WriteLine($"[Pipeline-G{Id}] Part #{part.Id}: {endToEnd} | first frame arrival -> final verdict {firstArrivalToVerdictMs:F0} ms | {part.DecisionText} | {timing}" +
                             (part.Missing.Count > 0 ? $" | missing: {string.Join(",", part.Missing.Select(m => $"CAM{m + 1}"))}" : ""));
+
+            try
+            {
+                TrackMissing(part, string.Join(", ", present.Select(s => $"CAM{s + 1} {part.Results[s].Verdict}")) +
+                                   $" -> {part.DecisionText}");
+            }
+            catch (Exception ex)
+            {
+                RuntimeLog.Write($"[Pipeline-G{Id}] Part #{part.Id}: missing-camera check failed: {ex.Message}");
+            }
 
             if (_owner._frameSaver != null)
             {

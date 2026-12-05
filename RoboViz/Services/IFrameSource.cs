@@ -29,4 +29,11 @@ public interface IFrameSource
     /// Returns null on timeout.
     /// </summary>
     CameraFrame? WaitForFrameAfter(int slot, long afterSequence, int timeoutMs);
+
+    /// <summary>
+    /// The pipeline saw parts without a frame from <paramref name="slot"/> while the other cameras of its trigger group
+    /// delivered (first such part at <paramref name="noFrameSince"/>). A camera source re-opens that camera if it has
+    /// indeed received nothing since then. Default: nothing (simulated sources).
+    /// </summary>
+    void RequestReconnect(int slot, string reason, DateTime noFrameSince) { }
 }

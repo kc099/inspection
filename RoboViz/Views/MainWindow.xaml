@@ -137,6 +137,11 @@
                                    FontFamily="{StaticResource ShareTechMono}"
                                    FontSize="10" Foreground="#FFB0BEC5"
                                    HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="10,0,0,8"/>
+                        <!-- Camera health (missing frames / reconnect), set by UpdateCameraHealth; collapsed when OK -->
+                        <TextBlock x:Name="CamStatus0" Text="" Visibility="Collapsed"
+                                   FontFamily="{StaticResource Montserrat}" FontSize="11" FontWeight="Bold"
+                                   Foreground="#FFFFC107" Background="#CC1A1A1E" TextWrapping="Wrap" TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Top" Margin="40,34,40,0" Padding="8,4"/>
                     </Grid>
                 </Border>
 
@@ -155,6 +160,11 @@
                                    FontFamily="{StaticResource ShareTechMono}"
                                    FontSize="10" Foreground="#FFB0BEC5"
                                    HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="10,0,0,8"/>
+                        <!-- Camera health (missing frames / reconnect), set by UpdateCameraHealth; collapsed when OK -->
+                        <TextBlock x:Name="CamStatus1" Text="" Visibility="Collapsed"
+                                   FontFamily="{StaticResource Montserrat}" FontSize="11" FontWeight="Bold"
+                                   Foreground="#FFFFC107" Background="#CC1A1A1E" TextWrapping="Wrap" TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Top" Margin="40,34,40,0" Padding="8,4"/>
                     </Grid>
                 </Border>
 
@@ -173,6 +183,11 @@
                                    FontFamily="{StaticResource ShareTechMono}"
                                    FontSize="10" Foreground="#FFB0BEC5"
                                    HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="10,0,0,8"/>
+                        <!-- Camera health (missing frames / reconnect), set by UpdateCameraHealth; collapsed when OK -->
+                        <TextBlock x:Name="CamStatus2" Text="" Visibility="Collapsed"
+                                   FontFamily="{StaticResource Montserrat}" FontSize="11" FontWeight="Bold"
+                                   Foreground="#FFFFC107" Background="#CC1A1A1E" TextWrapping="Wrap" TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Top" Margin="40,34,40,0" Padding="8,4"/>
                     </Grid>
                 </Border>
 
@@ -191,6 +206,11 @@
                                    FontFamily="{StaticResource ShareTechMono}"
                                    FontSize="10" Foreground="#FFB0BEC5"
                                    HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="10,0,0,8"/>
+                        <!-- Camera health (missing frames / reconnect), set by UpdateCameraHealth; collapsed when OK -->
+                        <TextBlock x:Name="CamStatus3" Text="" Visibility="Collapsed"
+                                   FontFamily="{StaticResource Montserrat}" FontSize="11" FontWeight="Bold"
+                                   Foreground="#FFFFC107" Background="#CC1A1A1E" TextWrapping="Wrap" TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Top" Margin="40,34,40,0" Padding="8,4"/>
                     </Grid>
                 </Border>
             </Grid>

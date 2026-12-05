@@ -27,17 +27,29 @@ namespace RoboViz
         private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
         {
             LogCrash("DispatcherUnhandled", e.Exception);
+            RuntimeLog.Write($"[App] Unhandled UI exception (see crash.log): {e.Exception.Message}");
             MessageBox.Show(e.Exception.ToString(), "Unhandled UI Exception", MessageBoxButton.OK, MessageBoxImage.Error);
             e.Handled = true;
         }
 
+        /// <summary>
+        /// An exception nothing caught, on any thread. The runtime ends the process once this handler returns.
+        /// Until 2026-12-05 this showed a MessageBox on the failing thread: on a camera grab thread or a worker that
+        /// blocked the thread behind a box that often sat behind the main window, so that camera froze while the others
+        /// ran on, until the box was closed or the program restarted. Now it only logs (crash.log and runtime.log) and
+        /// shows the box only when it is on the UI thread.
+        /// </summary>
         private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
         {
-            if (e.ExceptionObject is Exception ex)
-            {
-                LogCrash("AppDomainUnhandled", ex);
+            var ex = e.ExceptionObject as Exception;
+            string thread = $"thread {Environment.CurrentManagedThreadId} '{System.Threading.Thread.CurrentThread.Name}'";
+            LogCrash($"AppDomainUnhandled on {thread}, terminating={e.IsTerminating}", ex ?? new Exception(e.ExceptionObject?.ToString()));
+            RuntimeLog.Write($"[App] FATAL unhandled exception on {thread} - the program ends (see crash.log): {ex?.Message ?? e.ExceptionObject}");
+
+            bool onUiThread = false;
+            try { onUiThread = Current?.Dispatcher.CheckAccess() == true; } catch { }
+            if (onUiThread && ex != null)
                 MessageBox.Show(ex.ToString(), "Fatal Exception", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
         }
 
         private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)

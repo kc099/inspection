@@ -32,6 +32,7 @@ namespace RoboViz
         private TextBlock[] _verdictLabels = null!;
         private TextBlock[] _scoreLabels = null!;
         private TextBlock[] _camLabels = null!;
+        private TextBlock[] _camStatus = null!;
         private const int FrameCount = 4;
         private int _activeFrameCount = 4;
 
@@ -86,9 +87,14 @@ namespace RoboViz
             _verdictLabels = [VerdictLabel0, VerdictLabel1, VerdictLabel2, VerdictLabel3];
             _scoreLabels = [ScoreLabel0, ScoreLabel1, ScoreLabel2, ScoreLabel3];
             _camLabels = [CamLabel0, CamLabel1, CamLabel2, CamLabel3];
+            _camStatus = [CamStatus0, CamStatus1, CamStatus2, CamStatus3];
 
             _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            _clockTimer.Tick += (_, _) => DateTimeText.Text = DateTime.Now.ToString("yyyy-MM-dd  HH:mm:ss");
+            _clockTimer.Tick += (_, _) =>
+            {
+                DateTimeText.Text = DateTime.Now.ToString("yyyy-MM-dd  HH:mm:ss");
+                UpdateCameraHealth();
+            };
             _clockTimer.Start();
             DateTimeText.Text = DateTime.Now.ToString("yyyy-MM-dd  HH:mm:ss");
 
@@ -745,11 +751,67 @@ namespace RoboViz
             BtnAnalyze.IsEnabled = _currentImage != null;
         }
 
+        /// <summary>
+        /// Camera health line on each tile (1 s timer): a camera that is disconnected / being re-opened, or that sent no
+        /// frame for the latest part(s) of its trigger group while the other cameras did. Without it a stuck camera only
+        /// showed as a tile whose image stopped changing. Dim "reconnected" note for 10 min after a re-open; hidden when OK.
+        /// </summary>
+        private void UpdateCameraHealth()
+        {
+            if (_camStatus == null) return;
+            for (int i = 0; i < _camStatus.Length; i++)
+            {
+                string text = "";
+                System.Windows.Media.Brush color = WarningAmber;
+                try
+                {
+                    var st = _cameraManager?.GetSlotStatus(i);
+                    var (missed, since) = _triggerService?.GetMissedParts(i) ?? (0, null);
+                    if (st is { Armed: true } && st.State != "OK")
+                    {
+                        color = ErrorRed;
+                        text = st.State switch
+                        {
+                            "DISCONNECTED" => $"CAM {i + 1} DISCONNECTED{(st.LastProblemAt is DateTime d ? $" at {d:HH:mm:ss}" : "")} - reconnecting",
+                            "RECONNECTING" => $"CAM {i + 1} reconnecting (attempt {st.Attempt})...",
+                            "RECONNECT FAILED" => $"CAM {i + 1} re-open failed (attempt {st.Attempt}): {st.LastProblem}" +
+                                                  (st.NextAttemptAt is DateTime n ? $" - next try {n:HH:mm:ss}" : ""),
+                            _ => $"CAM {i + 1} {st.State}",
+                        };
+                    }
+                    else if (missed > 0)
+                    {
+                        text = $"NO FRAME from CAM {i + 1} in last {missed} part(s) since {since:HH:mm:ss}" +
+                               (st?.NextAttemptAt != null ? " - reconnect requested" : "") +
+                               " - parts decided by the other cameras";
+                    }
+                    else if (st is { Armed: true, LastReconnectAt: DateTime rc } && DateTime.Now - rc < TimeSpan.FromMinutes(10))
+                    {
+                        color = DimGray;
+                        text = $"CAM {i + 1} reconnected {rc:HH:mm:ss}" + (st.Reconnects > 1 ? $" ({st.Reconnects}x since start)" : "");
+                    }
+                }
+                catch
+                {
+                    text = "";
+                }
+
+                var tb = _camStatus[i];
+                if (tb.Text != text) tb.Text = text;
+                tb.Foreground = color;
+                var vis = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (tb.Visibility != vis) tb.Visibility = vis;
+            }
+        }
+
         /// <summary>Text under a camera's tile. Geometry verdicts: why (failed metrics or "contour detection failed").
         /// Otherwise the Mask R-CNN part: top defect score + its mask area, how many patches were ignored as smaller
         /// than the min defect area, and a note when the ring was at the frame edge so geometry was not checked.</summary>
         private static string DefectSummary(InspectionResult r)
         {
+            // The inspection threw: the PASS is the default, not a judgement of the part.
+            if (r.PassedAfterError)
+                return $"inspection error -> PASS by default: {r.ErrorMessage}";
             // Wrong model button: the tile says so first (the geometry was judged with the matching model's limits).
             string mismatch = r.ModelMismatch != null
                 ? $"MODEL? ring = {r.JudgedWithModel} ({(r.JudgedWithModel == "Model 1" ? "Model 2" : "Model 1")} selected)"
@@ -1074,13 +1136,9 @@ namespace RoboViz
                         }
                         catch (Exception ex)
                         {
-                            Debug.WriteLine($"[Analyze] CAM {i + 1}: inspection FAILED: {ex}");
-                            results[i] = new InspectionResult
-                            {
-                                Verdict = "ERROR",
-                                ErrorMessage = $"Inspection failed: {ex.Message}",
-                                FailReasons = [$"Inspection failed: {ex.Message}"],
-                            };
+                            // Same rule as the live pipeline: a camera whose inspection throws passes (tile says why).
+                            RuntimeLog.Write($"[Analyze] CAM {i + 1}: inspection FAILED - shown as PASS: {ex}");
+                            results[i] = InspectionResult.PassAfterError($"Inspection failed: {ex.Message}");
                         }
                     })
                     { IsBackground = true, Name = $"AnalyzeWorker_CAM{slotConfigs[i].Slot + 1}" };

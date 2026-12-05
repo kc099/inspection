@@ -52,4 +52,20 @@ public class InspectionResult
     public long OverlayMs { get; set; }
 
     public Bitmap? OverlayImage { get; set; }
+
+    /// <summary>True when the inspection threw and this camera's verdict is the default PASS (see
+    /// <see cref="PassAfterError"/>); <see cref="ErrorMessage"/> says what failed.</summary>
+    public bool PassedAfterError { get; set; }
+
+    /// <summary>
+    /// Result for a camera whose inspection threw an exception: PASS, so the camera neither rejects the part nor holds
+    /// it up; the other cameras' verdicts decide (user decision 2026-12-05). The error is kept in
+    /// <see cref="ErrorMessage"/>, shown on the tile and written to runtime.log by the caller.
+    /// </summary>
+    public static InspectionResult PassAfterError(string message) => new()
+    {
+        Verdict = "PASS",
+        ErrorMessage = message,
+        PassedAfterError = true,
+    };
 }

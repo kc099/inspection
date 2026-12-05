@@ -4,6 +4,71 @@ A running, dated record of changes made in response to items tracked in [`docs/b
 
 ---
 
+## 2026-12-05 <a id="2026-12-05-1"></a>
+
+### Fix: one camera's image freezes until restart (seen on CAM2); missing cameras and failing inspections never reject
+
+`Services/CameraManager.cs`, `Services/TriggerService.cs`, `Services/RuntimeLog.cs` (new), `Services/IFrameSource.cs`,
+`Models/InspectionResult.cs`, `App.xaml.cs`, `Views/MainWindow.xaml(.cs)`
+
+**Symptom on the line:** the CAM2 tile stopped changing while CAM1 / CAM3 / CAM4 went on; only a restart of the program
+brought it back. Nothing was logged (the Release build has no Debug output).
+
+**Causes found in the code** (no log from the line exists, so which one hit CAM2 is not proven):
+
+1. *Grab thread without a catch, and a crash handler that blocks the thread.* Each camera has its own grab thread
+   (`GrabThreadProc`). An exception in it (SDK call, `ToBitmap`, clock sync) was not caught. `App.OnUnhandledException`
+   then called `MessageBox.Show` *on that thread*. A box from a background thread has no owner window and can open behind
+   the main window, unseen; the thread waited on it, and that camera delivered nothing more while the other threads ran
+   on. The process only ends once the handler returns, so this looks exactly like "one camera frozen until restart".
+2. *Camera errors swallowed, no reconnect.* Every `GetImageBuffer` result other than OK (e.g. the camera dropped off the
+   network, stream errors) was treated like a timeout: loop again, forever, without a log line. A camera that
+   disconnected or whose stream broke was never re-opened; only a restart opened it again.
+3. Nothing showed it: the tile kept the last image, and a part without CAM2 was decided by CAM3 / CAM4 without a word.
+
+**Now:**
+
+- `CameraManager` grab thread: the body is in a try / catch (logged, rate-limited, the loop goes on). Errors from
+  `GetImageBuffer` are counted; 20 in a row → the camera is re-opened. On timeouts `IsConnected` is checked every 5 s; the
+  SDK's `DeviceExceptionEvent` (disconnect) is subscribed. Re-open = close, find the camera again by serial number,
+  open, apply the same hardware-trigger / camera settings, start grabbing. Runs on the camera's own grab thread, retries
+  after 2, 5, 10, then every 30 s. Frames with lost packets are logged (count since start), not dropped.
+- `TriggerService` missing-camera watchdog: a camera that sends no frame for a part while another camera of its trigger
+  group did is logged; after 3 such parts in a row the camera source is asked to re-open it (again every 10 parts). It is
+  re-opened only if it really received nothing since the first miss (a camera that delivers, but too late for the part
+  window, is only logged).
+- **Decisions (user, 2026-12-05):** a missing camera never rejects a part: the cameras that delivered decide it (as
+  before; now logged and shown). If all cameras of a group are missing there is no part and nothing fires. A camera whose
+  inspection (or the processing around it) throws gives **PASS** for that part (`InspectionResult.PassAfterError`); the
+  other cameras still decide. The part always completes (verdict + completion are guaranteed in a `finally`), so READY can
+  never stay low because of one failed frame. Manual Analyze follows the same rule.
+- `App.OnUnhandledException`: logs to `crash.log` and `runtime.log`; shows a box only on the UI thread. An exception
+  nobody caught on a background thread now ends the program (as .NET does) instead of freezing one camera behind a box.
+  All known thread entry points (grab threads, inspection workers, part-window timers) now catch their exceptions.
+- Tiles show a status line (1 s timer): `NO FRAME from CAM n in last N part(s) since ...`, `DISCONNECTED`,
+  `reconnecting (attempt n)`, `re-open failed ... next try ...`, then a dim `reconnected hh:mm:ss` for 10 minutes. A camera
+  whose PASS came from an error shows `inspection error -> PASS by default: ...` under the tile.
+- New `runtime.log` next to the exe: camera errors, disconnects, re-opens, lost packets, missing cameras per part
+  (with the verdicts that decided the part), inspection failures with stack trace. Kept across restarts (unlike
+  `gpu_init.log`), rolled over to `runtime.old.log` at 5 MB; repeating events are written at most once a minute with a count.
+
+**Tested:** Debug / Release / Bench build. A scratch test ran the real `TriggerService` with a simulated camera source:
+CAM2 missing for 4 parts (decided by CAM3 / CAM4, one re-open request after the 3rd), CAM2 / CAM3+CAM4 inspection
+throwing (PASS for those cameras, part completes), only CAM2 delivering, recovery - all parts completed. The camera
+re-open itself needs the real cameras: on the line, pull CAM2's network cable for ~10 s during a run and plug it back; the
+tile and `runtime.log` should show the disconnect, the re-open attempts and `re-opened`.
+
+**Not done / known:**
+
+- The SDK's `StreamExceptionEvent` is not used (USB cameras only; the line cameras are GigE).
+- The different masks for the same loaded image on CAM2 vs CAM3 / CAM4 are not changed: each slot is resized as it
+  was trained (CAM2 top view vs side views), so the model sees different inputs. Expected, not a bug.
+- If CAM2 is missing *and* the CAM3 / CAM4 frames have no capture time (camera clock sync failed), the coil time base is
+  missing and the decision waits for the part window (500 ms); a coil delay shorter than that fires late (logged as
+  DEADLINE MISSED). Unchanged; normally the capture time is there.
+
+---
+
 ## 2026-12-03 <a id="2026-12-03-6"></a>
 
 ### Change: one model file - `maskrcnn_oring_combined_op15.onnx` removed
